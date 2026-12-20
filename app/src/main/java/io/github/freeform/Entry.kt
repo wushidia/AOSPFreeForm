@@ -1,0 +1,694 @@
+package io.github.freeform
+
+import android.app.ActivityManager.RunningTaskInfo
+import android.app.ActivityOptions
+import android.app.Application
+import android.app.Instrumentation
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Rect
+import android.os.*
+import android.util.Log
+import android.view.SurfaceControl
+import android.view.WindowManager.LayoutParams
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.*
+import java.util.concurrent.FutureTask
+
+private fun <T> onMain(action: () -> T): T {
+    if (Looper.myLooper() == Looper.getMainLooper()) return action()
+    val work = FutureTask { action() }
+    Handler(Looper.getMainLooper()).post(work)
+    return work.get()
+}
+
+class Entry : XposedModule() {
+    private lateinit var loader: ClassLoader
+    private var shell: Windows? = null
+    private var launcher: Quickstep? = null
+
+    private var process = ""
+
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        process = param.processName
+    }
+
+    override fun onPackageReady(param: PackageReadyParam) {
+        if ((process != SYSTEM_UI && process != LAUNCHER) || !param.isFirstPackage) return
+        loader = param.classLoader
+        val create =
+            Instrumentation::class
+                .java
+                .getDeclaredMethod("callApplicationOnCreate", Application::class.java)
+        hook(create).intercept { chain ->
+            val app = chain.getArg(0) as Application
+            if (app.packageName == SYSTEM_UI && shell == null) install(app, null)
+            val result = chain.proceed()
+            if (app.packageName == LAUNCHER && launcher == null) installDesktop(app, null)
+            result
+        }
+    }
+
+    private fun installDesktop(app: Application, saved: Bundle?) {
+        launcher =
+            Quickstep(app, getRemotePreferences(GROUP), loader).also { it.install(this, saved) }
+    }
+
+    private fun install(app: Application, saved: ArrayList<Bundle>?, split: IntArray? = null) {
+        val windows = Windows(app, getRemotePreferences(GROUP), loader)
+        shell = windows
+        val prefix = "com.android.wm.shell."
+        // The non-focusable controls overlay does not receive the app's IME insets.
+        val displayIme = loader.loadClass(prefix + "common.DisplayImeController\$PerDisplay")
+        val imeId = Class.forName("android.view.InsetsSource").getField("ID_IME").getInt(null)
+        hook(
+                displayIme.declaredMethods.first {
+                    it.name == "insetsChanged" && it.parameterCount == 1
+                }
+            )
+            .intercept { chain ->
+                if (chain.thisObject!!.field("mDisplayId") == 0) {
+                    val source = chain.getArg(0)!!.call("peekSource", imeId)
+                    val top =
+                        if (source?.call("isVisible") == true) (source.call("getFrame") as Rect).top
+                        else 0
+                    windows.main.post { windows.keyboard(top) }
+                }
+                chain.proceed()
+            }
+        // A launcher tap can reuse a task without creating an OPEN transition.
+        val stack = loader.loadClass(prefix + "common.TaskStackListenerImpl")
+        hook(
+                stack.getDeclaredMethod(
+                    "onActivityRequestedOrientationChanged",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                )
+            )
+            .intercept { chain ->
+                val id = chain.getArg(0) as Int
+                val orientation = chain.getArg(1) as Int
+                windows.main.post { windows.tasks[id]?.orientation(orientation) }
+                chain.proceed()
+            }
+        val restart =
+            stack.getDeclaredMethod(
+                "onActivityRestartAttempt",
+                RunningTaskInfo::class.java,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+            )
+        hook(restart).intercept { chain ->
+            val info = chain.getArg(0) as RunningTaskInfo
+            val result = chain.proceed()
+            windows.main.post {
+                val task = windows.tasks[info.taskId]
+                if (
+                    task != null &&
+                        task.token == info.tokenHandle &&
+                        task.settled() &&
+                        !task.exiting
+                ) {
+                    if (task.mode == Mode.NORMAL) windows.raise(task) else task.restore()
+                }
+            }
+            result
+        }
+        // Android may leave an always-on-top root visible even after it accepted
+        // moveTaskToBack. Its TO_BACK request still identifies the departing task.
+        val player = loader.loadClass(prefix + "transition.Transitions\$TransitionPlayerImpl")
+        hook(player.declaredMethods.first { it.name == "requestStartTransition" }).intercept { chain
+            ->
+            val request = chain.getArg(1)
+            if (windows.transforms.isNotEmpty() && request?.call("getType") == 4) {
+                val target = request.call("getTriggerTask")
+                if (target != null) {
+                    val id = target.field("taskId") as Int
+                    val token = target.field("token")
+                    windows.main.post {
+                        val task = windows.tasks[id]
+                        if (
+                            task != null &&
+                                task.token == token &&
+                                task.visible &&
+                                task.mode == Mode.NORMAL &&
+                                !task.exiting
+                        ) {
+                            Log.i(TAG, "task $id moved to back")
+                            task.exit(true)
+                        }
+                    }
+                }
+            }
+            chain.proceed()
+        }
+        val recents = loader.loadClass(prefix + "recents.RecentsTransitionHandler")
+        for (method in recents.declaredMethods.filter { it.name == "startRecentsTransition" }) {
+            hook(method).intercept { chain ->
+                // Recents builds its animation targets from the currently focused task.
+                if (windows.transforms.isNotEmpty()) onMain { windows.recents.prepare() }
+                chain.proceed()
+            }
+        }
+        val listener = loader.loadClass(prefix + "freeform.FreeformTaskListener")
+        for (method in listener.declaredMethods) when (method.name) {
+            "onTaskAppeared" ->
+                hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    val task = chain.getArg(0) as RunningTaskInfo
+                    val leash = chain.getArg(1) as SurfaceControl
+                    if (windows.accepts(task) && leash.isValid) {
+                        val copy = leash.copyForTask()
+                        windows.main.post { windows.appear(task, copy) }
+                    }
+                    result
+                }
+            "onTaskInfoChanged",
+            "onTaskVanished" ->
+                hook(method).intercept { chain ->
+                    val task = chain.getArg(0) as RunningTaskInfo
+                    val result = chain.proceed()
+                    windows.main.post {
+                        if (method.name == "onTaskVanished") windows.vanish(task)
+                        else windows.update(task)
+                    }
+                    result
+                }
+        }
+        val caption = loader.loadClass(prefix + "windowdecor.CaptionWindowDecorViewModel")
+        for (method in caption.declaredMethods) when (method.name) {
+            "onTaskOpening",
+            "onTaskChanging",
+            "onTaskInfoChanged",
+            "onTaskClosing" ->
+                hook(method).intercept { chain ->
+                    val task = chain.getArg(0) as RunningTaskInfo
+                    if (!windows.accepts(task)) chain.proceed()
+                    else {
+                        if (method.parameterCount == 4) {
+                            val start = chain.getArg(2) as SurfaceControl.Transaction
+                            val finish = chain.getArg(3) as SurfaceControl.Transaction
+                            windows.transforms[task.taskId]?.let {
+                                it.applyTo(start)
+                                it.applyTo(finish)
+                            }
+                            windows.main.post {
+                                windows.transition(task, method.name == "onTaskOpening")
+                            }
+                        }
+                        if (method.returnType == Boolean::class.javaPrimitiveType) true else null
+                    }
+                }
+        }
+        // A temporary panel can open together with a translucent caller activity
+        // or the exit of the system chooser. Only the panel has a task spring.
+        val translucentActivity = (1 shl 2) or (1 shl 10) // FLAG_TRANSLUCENT | FLAG_FILLS_TASK
+        val remote = loader.loadClass(prefix + "transition.RemoteTransitionHandler")
+        hook(remote.declaredMethods.first { it.name == "startAnimation" && it.parameterCount == 5 })
+            .intercept { chain ->
+                val changes = chain.getArg(1)!!.call("getChanges") as List<*>
+                val closingPanel = changes.singleOrNull { item ->
+                    val task = item!!.call("getTaskInfo") as? RunningTaskInfo
+                    task != null &&
+                        item.call("getMode") == 2 &&
+                        task.baseIntent.temporaryWindow &&
+                        windows.accepts(task)
+                }
+                if (
+                    closingPanel != null &&
+                        changes.all { item ->
+                            item === closingPanel ||
+                                when (item!!.call("getMode")) {
+                                    2,
+                                    4 ->
+                                        item.call("getTaskInfo") == null &&
+                                            (item.call("getFlags") as Int) and
+                                                translucentActivity == translucentActivity
+                                    6 ->
+                                        item.call("getStartAbsBounds") ==
+                                            item.call("getEndAbsBounds") &&
+                                            item.call("getStartRotation") ==
+                                                item.call("getEndRotation")
+                                    else -> false
+                                }
+                        }
+                ) {
+                    val info = closingPanel.call("getTaskInfo") as RunningTaskInfo
+                    val start = chain.getArg(2) as SurfaceControl.Transaction
+                    val end = chain.getArg(3) as SurfaceControl.Transaction
+                    val finish = chain.getArg(4)!!
+                    val shellThread = Handler(Looper.myLooper()!!)
+                    val leash = closingPanel.call("getLeash") as SurfaceControl
+                    val frame = windows.transforms[info.taskId]
+                    for (item in changes) {
+                        if (item !== closingPanel && item!!.call("getMode") in listOf(2, 4))
+                            start.setVisibility(item.call("getLeash") as SurfaceControl, false)
+                    }
+                    // Shell owns removal after a result. Animate from the on-screen geometry,
+                    // and never restore the full-size task in the finish transaction.
+                    if (frame != null) frame.applyTo(start) else start.setVisibility(leash, false)
+                    end.setVisibility(leash, false)
+                    start.apply()
+                    fun done() {
+                        shellThread.post { finish.call("onTransitionFinished", null) }
+                    }
+                    onMain {
+                        val task = windows.tasks[info.taskId]
+                        if (task == null || task.exiting || frame?.visible != true) done()
+                        else task.closeFromShell(::done)
+                    }
+                    return@intercept true
+                }
+                // A translucent SDK relay and its destination can be animated
+                // by Shell as a CLOSE even if the incoming page has NO_ANIMATION.
+                if (windows.relays.isNotEmpty() && changes.size == 2) {
+                    val outgoing = changes.firstOrNull { it!!.call("getMode") in listOf(2, 4) }
+                    val incoming = changes.firstOrNull { it!!.call("getMode") in listOf(1, 3) }
+                    if (
+                        outgoing != null &&
+                            incoming != null &&
+                            windows.isRelaySwap(outgoing, incoming)
+                    ) {
+                        val t = chain.getArg(2) as SurfaceControl.Transaction
+                        val page = incoming.call("getLeash") as SurfaceControl
+                        t.setVisibility(outgoing.call("getLeash") as SurfaceControl, false)
+                            .setVisibility(page, true)
+                            .setAlpha(page, 1f)
+                        t.apply()
+                        val finish = chain.getArg(4)!!
+                        Handler(Looper.myLooper()!!).post {
+                            finish.call("onTransitionFinished", null)
+                        }
+                        return@intercept true
+                    }
+                }
+                val change =
+                    changes.singleOrNull { item ->
+                        val task =
+                            item!!.call("getTaskInfo") as? RunningTaskInfo
+                                ?: return@singleOrNull false
+                        if (!windows.accepts(task)) return@singleOrNull false
+                        when (item.call("getMode")) {
+                            1,
+                            3 -> true
+                            // A late splash replacement can submit a second CHANGE that
+                            // resets the crop even though the app bounds did not change.
+                            6 ->
+                                changes.size == 1 &&
+                                    windows.transforms[task.taskId]?.visible == true &&
+                                    item.call("getStartAbsBounds") ==
+                                        item.call("getEndAbsBounds") &&
+                                    item.call("getStartRotation") == item.call("getEndRotation")
+                            else -> false
+                        }
+                    } ?: return@intercept chain.proceed()
+                val info = change.call("getTaskInfo") as RunningTaskInfo
+                val share = info.baseIntent.shareRequest
+                if (
+                    change.call("getMode") != 6 &&
+                        !windows.iconLaunch(info) &&
+                        info.baseIntent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION == 0 &&
+                        !share
+                )
+                    return@intercept chain.proceed()
+                val closing = mutableListOf<SurfaceControl>()
+                val relays = mutableListOf<SurfaceControl>()
+                for (item in changes) {
+                    if (item === change) continue
+                    val other = item!!.call("getTaskInfo") as? RunningTaskInfo
+                    val flags = item.call("getFlags") as Int
+                    if (other == null && flags and 2 != 0) continue
+                    val mode = item.call("getMode")
+                    // A transparent proxy has no TaskInfo. Letting Shell animate the
+                    // whole group gives the desktop animator a second writer on the panel.
+                    if (
+                        info.baseIntent.temporaryWindow &&
+                            other == null &&
+                            mode in listOf(1, 3) &&
+                            flags and translucentActivity == translucentActivity &&
+                            item.call("getActivityComponent") != null
+                    ) {
+                        relays += item.call("getLeash") as SurfaceControl
+                        continue
+                    }
+                    if (
+                        mode == 6 &&
+                            other?.mode == 1 &&
+                            item.call("getStartAbsBounds") == item.call("getEndAbsBounds")
+                    )
+                        continue
+                    if (
+                        (share || info.baseIntent.temporaryWindow) &&
+                            mode in listOf(2, 4) &&
+                            other?.mode == 1
+                    ) {
+                        closing += item.call("getLeash") as SurfaceControl
+                        continue
+                    }
+                    return@intercept chain.proceed()
+                }
+                val start = chain.getArg(2) as SurfaceControl.Transaction
+                val end = chain.getArg(3) as SurfaceControl.Transaction
+                val leash = change.call("getLeash") as SurfaceControl
+                (change.call("getSnapshot") as? SurfaceControl)?.let {
+                    start.setVisibility(it, false)
+                }
+                fun compose(t: SurfaceControl.Transaction) {
+                    val frame = windows.transforms[info.taskId]
+                    if (frame == null) t.setAlpha(leash, 0f) else frame.applyTo(t)
+                }
+                // The chooser owns a separate dim surface. Remove both in the
+                // opening transaction so the dim cannot outlive its window.
+                for (layer in closing) start.setVisibility(layer, false)
+                // setupStartState can leave the incoming activity at zero alpha.
+                for (layer in relays) start.setVisibility(layer, true).setAlpha(layer, 1f)
+                compose(start)
+                start.apply()
+                val finish = chain.getArg(4)!!
+                Handler(Looper.myLooper()!!).post {
+                    // The first app frame can land between OPEN and finish.
+                    compose(end)
+                    finish.call("onTransitionFinished", null)
+                }
+                true
+            }
+        // Shell restores the original task transform when it reparents the recents
+        // leash. Reapply the latest frame in that same transaction, before it is shown.
+        val recentsFinish = mutableMapOf<IBinder, SurfaceControl.Transaction>()
+        val observer = loader.loadClass(prefix + "freeform.FreeformTaskTransitionObserver")
+        for (method in observer.declaredMethods) when (method.name) {
+            "onTransitionReady" ->
+                hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    val info = chain.getArg(1)!!
+                    // TRANSIT_START_RECENTS_TRANSITION and TRANSIT_END_RECENTS_TRANSITION.
+                    if (
+                        windows.transforms.isNotEmpty() && info.call("getType") as Int in 1021..1022
+                    ) {
+                        recentsFinish[chain.getArg(0) as IBinder] =
+                            chain.getArg(3) as SurfaceControl.Transaction
+                        if (info.call("getType") as Int == 1021)
+                            windows.main.post { windows.recents.warm() }
+                    }
+                    val changes = info.call("getChanges") as List<*>
+                    for (change in changes) {
+                        val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
+                        if (task.mode != FREEFORM) continue
+                        val mode = change.call("getMode")
+                        windows.main.post { windows.transition(task, mode == 1 || mode == 3) }
+                    }
+                    result
+                }
+            "onTransitionMerged" ->
+                hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    recentsFinish.remove(chain.getArg(0) as IBinder)?.let { finish ->
+                        for (frame in windows.transforms.values) if (frame.visible)
+                            frame.applyTo(finish)
+                    }
+                    windows.main.post { windows.afterTransition() }
+                    result
+                }
+            "onTransitionFinished" ->
+                hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    recentsFinish.remove(chain.getArg(0) as IBinder)?.let { finish ->
+                        for (frame in windows.transforms.values) if (frame.visible)
+                            frame.applyTo(finish)
+                    }
+                    windows.main.post { windows.afterTransition() }
+                    result
+                }
+        }
+        val tile = loader.loadClass("com.android.systemui.qs.external.CustomTile")
+        hook(tile.declaredMethods.first { it.name == "handleClick" }).intercept { chain ->
+            val component = chain.thisObject!!.call("getComponent") as android.content.ComponentName
+            if (
+                component.packageName == PACKAGE &&
+                    component.className == "$PACKAGE.MiniTile" &&
+                    windows.active()
+            ) {
+                windows.main.post { windows.shrink() }
+                null
+            } else chain.proceed()
+        }
+        windows.notifications.install(this, loader)
+        windows.start(saved)
+        if (split != null) windows.main.post { windows.split.resume(split) }
+        Log.i(TAG, "SystemUI ready, restored=${saved?.size ?: 0}")
+    }
+
+    override fun onSystemServerStarting(param: SystemServerStartingParam) {
+        loader = param.classLoader
+        installServer()
+    }
+
+    private fun installServer() {
+        val prefs = getRemotePreferences(GROUP)
+        installAppLinks(prefs)
+        installWindowBars(loader, prefs)
+        val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
+        // BackNavigationController cancels a pending outside tap when it takes the
+        // gesture. AOSP normally defers only taps *into* a freeform task.
+        hook(wm.declaredMethods.first { it.name == "shouldDelayTouchOutside" }).intercept { chain ->
+            if (chain.proceed() == true) return@intercept true
+            val current = chain.thisObject!!.field("mFocusedInputTarget") ?: return@intercept false
+            val touched = chain.getArg(0)!!
+            if (current === touched || touched.call("getDisplayId") != 0) return@intercept false
+            val task = current.call("getActivityRecord")?.call("getTask") ?: return@intercept false
+            task.call("inFreeformWindowingMode") == true &&
+                task.call("getDisplayId") == 0 &&
+                prefs.getBoolean("enabled", true)
+        }
+        // Display.getRealMetrics reads maxBounds. Fullscreen children of floating
+        // tasks must see their own viewport when sizing controls from that API.
+        val activity = loader.loadClass("com.android.server.wm.ActivityRecord")
+        hook(activity.getDeclaredMethod("resolveOverrideConfiguration", Configuration::class.java))
+            .intercept { chain ->
+                val result = chain.proceed()
+                val parent = chain.getArg(0)!!.field("windowConfiguration")!!
+                val mode = parent.call("getWindowingMode")
+                if ((mode == FREEFORM || mode == 6) && prefs.getBoolean("enabled", true)) {
+                    val record = chain.thisObject!!
+                    val config = record.call("getResolvedOverrideConfiguration") as Configuration
+                    val window = config.field("windowConfiguration")!!
+                    // Resolve the first client configuration before Shell's task callback.
+                    // Delivering freeform followed by fullscreen can relaunch a cold activity.
+                    if (
+                        mode == FREEFORM &&
+                            window.call("getWindowingMode") == 0 &&
+                            record.call("getDisplayId") == 0 &&
+                            record.call("isActivityTypeStandardOrUndefined") == true
+                    )
+                        window.call("setWindowingMode", 1)
+                    if (window.call("getWindowingMode") == 1) {
+                        val bounds = window.call("getBounds") as Rect
+                        // A fullscreen child can be clipped to the physical display even
+                        // though the freeform task scales its whole logical viewport.
+                        // Inherit the task's geometry together when the child fills it.
+                        if (mode == FREEFORM && bounds.isEmpty) {
+                            window.call("setAppBounds", null)
+                            config.screenWidthDp = Configuration.SCREEN_WIDTH_DP_UNDEFINED
+                            config.screenHeightDp = Configuration.SCREEN_HEIGHT_DP_UNDEFINED
+                            config.orientation = Configuration.ORIENTATION_UNDEFINED
+                        }
+                        window.call(
+                            "setMaxBounds",
+                            if (bounds.isEmpty) parent.call("getBounds") else bounds,
+                        )
+                    }
+                }
+                result
+            }
+    }
+
+    private fun installAppLinks(prefs: SharedPreferences) {
+        // A translucent share trampoline may show several progress dialogs while
+        // resolving the destination. They have no panel content to dim yet.
+        val displayPolicy = loader.loadClass("com.android.server.wm.DisplayPolicy")
+        hook(displayPolicy.declaredMethods.first { it.name == "adjustWindowParamsLw" }).intercept {
+            chain ->
+            val result = chain.proceed()
+            val attrs = chain.getArg(1) as LayoutParams
+            if (attrs.flags and LayoutParams.FLAG_DIM_BEHIND == 0) return@intercept result
+            val activity = chain.getArg(0)!!.call("getActivityRecord") ?: return@intercept result
+            if (activity.call("fillsParent") == true) return@intercept result
+            val base =
+                activity.call("getTask")?.call("getBaseIntent") as? Intent
+                    ?: return@intercept result
+            if (
+                base.temporaryWindow &&
+                    base.shareRequest &&
+                    base.component == (activity.field("intent") as Intent).component
+            )
+                attrs.flags = attrs.flags and LayoutParams.FLAG_DIM_BEHIND.inv()
+            result
+        }
+        val starter = loader.loadClass("com.android.server.wm.ActivityStarter")
+        // A result-bearing launch must retain resultTo. NEW_TASK would cancel it in
+        // ActivityStarter.setInitialState before the new activity has even opened.
+        val separate = ThreadLocal<Any>()
+        for (method in
+            starter.declaredMethods.filter {
+                it.name == "computeTargetTask" || it.name == "resolveReusableTask"
+            }) hook(method).intercept { chain ->
+            val target = separate.get()
+            if (target != null && chain.thisObject!!.field("mStartActivity") === target) null
+            else chain.proceed()
+        }
+        val taskClass = loader.loadClass("com.android.server.wm.Task")
+        // Only alter the task identity of the isolated launch. ActivityStarter
+        // has already decided to create a new task, so normal app cards stay intact.
+        hook(taskClass.getDeclaredMethod("setIntent", Intent::class.java, ActivityInfo::class.java))
+            .intercept { chain ->
+                val intent = chain.getArg(0) as? Intent ?: return@intercept chain.proceed()
+                val target = separate.get() ?: return@intercept chain.proceed()
+                if (target.field("intent") !== intent) return@intercept chain.proceed()
+                val identity = Intent(intent).setIdentifier(PANEL_ID)
+                val info =
+                    ActivityInfo(chain.getArg(1) as ActivityInfo).apply {
+                        flags =
+                            (flags or ActivityInfo.FLAG_AUTO_REMOVE_FROM_RECENTS) and
+                                ActivityInfo.FLAG_RELINQUISH_TASK_IDENTITY.inv()
+                        taskAffinity = null
+                    }
+                chain.proceed(arrayOf(identity, info))
+            }
+        hook(starter.declaredMethods.first { it.name == "startActivityInner" }).intercept { chain ->
+            val target = chain.getArg(0)!!
+            val intent = target.field("intent") as Intent
+            val origin = chain.getArg(1)
+            if (origin != null && origin.field("packageName") == target.field("packageName")) {
+                // A transparent relay can request another task for its next
+                // page. It already has an isolated task with no app affinity.
+                if (
+                    origin.call("fillsParent") == false &&
+                        (origin.call("getTask")?.call("getBaseIntent") as? Intent)
+                            ?.temporaryWindow == true &&
+                        intent.flags and Intent.FLAG_ACTIVITY_MULTIPLE_TASK == 0
+                ) {
+                    intent.removeFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                }
+                return@intercept chain.proceed()
+            }
+            val share = intent.shareRequest
+            val key = if (share) "openShare" else "openLogin"
+            if (!prefs.getBoolean(key, false) || !prefs.getBoolean("enabled", true))
+                return@intercept chain.proceed()
+            val info = target.field("info") as ActivityInfo
+            val needsResult = target.field("resultTo") != null
+            if (
+                origin == null &&
+                    (share ||
+                        intent.action == Intent.ACTION_MAIN ||
+                        target.field("launchedFromUid") == info.applicationInfo.uid)
+            )
+                return@intercept chain.proceed()
+            if (!share && !intent.isLoginRequest(info, needsResult))
+                return@intercept chain.proceed()
+            // Context.startActivity has no source record. Use the focused page
+            // only as a display reference for its own UID, never as resultTo.
+            val source =
+                origin
+                    ?: chain.thisObject!!
+                        .field("mRootWindowContainer")!!
+                        .call("getTopDisplayFocusedRootTask")
+                        ?.call("topRunningActivity")
+                        ?.takeIf { it.call("getUid") == target.field("launchedFromUid") }
+                    ?: return@intercept chain.proceed()
+            if (
+                chain.getArg(6) != null ||
+                    chain.getArg(7) != null ||
+                    source.field("mUserId") != target.field("mUserId") ||
+                    source.call("getDisplayId") != 0 ||
+                    source.call("getActivityType") != 1 ||
+                    source.call("isVisibleRequested") != true &&
+                        source.call("getTask")?.call("isVisible") != true ||
+                    target.call("isActivityTypeStandardOrUndefined") != true ||
+                    target.call("isResolverOrDelegateActivity") == true ||
+                    target.call("isNoDisplay") == true ||
+                    intent.flags and Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT != 0
+            )
+                return@intercept chain.proceed()
+
+            val options = chain.getArg(5) as? ActivityOptions ?: ActivityOptions.makeBasic()
+            if (
+                options.call("getLaunchWindowingMode") != 0 ||
+                    options.launchDisplayId > 0 ||
+                    options.call("getLaunchRootTask") != null ||
+                    options.call("getLaunchTaskId") != -1
+            )
+                return@intercept chain.proceed()
+            // Preserve the resolved component, data, extras and URI grants of this launch.
+            intent.addFlags(
+                Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
+            if (!needsResult)
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            val display = source.call("getDisplayContent")!!
+            val screen = display.call("getBounds") as Rect
+            val landscape = requestedDirection(info.screenOrientation) == 2
+            val frame =
+                launchFrame(
+                    screen,
+                    prefs.getInt("width", 70),
+                    prefs.getInt("height", 112),
+                    landscape,
+                )
+            options.launchBounds = frame
+            options.call("setLaunchWindowingMode", FREEFORM)
+            val args = chain.args.toTypedArray()
+            args[5] = options
+            val previous = separate.get()
+            separate.set(target)
+            try {
+                chain.proceed(args)
+            } finally {
+                if (previous == null) separate.remove() else separate.set(previous)
+            }
+        }
+    }
+
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        val state = Bundle()
+        shell?.let { windows ->
+            onMain {
+                state.putIntArray("split", windows.split.panes.map { it.id }.toIntArray())
+                state.putParcelableArrayList("windows", windows.detach())
+            }
+        }
+        launcher?.let { onMain { it.detach(state) } }
+        param.setSavedInstanceState(
+            arrayOf(
+                if (::loader.isInitialized) loader else null,
+                shell?.app ?: launcher?.app,
+                state,
+            )
+        )
+        shell = null
+        launcher = null
+
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        process = param.processName
+        val old = param.savedInstanceState as Array<*>
+        param.oldHookHandles.forEach { it.unhook() }
+        loader = old[0] as? ClassLoader ?: return
+        if (param.isSystemServer) installServer()
+        else if (process == LAUNCHER)
+            onMain { installDesktop(old[1] as Application, old[2] as Bundle) }
+        else if (process == SYSTEM_UI) {
+            val app = old[1] as Application
+            val state = old[2] as Bundle
+            val saved = state.getParcelableArrayList("windows", Bundle::class.java)
+            onMain { install(app, saved, state.getIntArray("split")) }
+        }
+        Log.i(TAG, "Hot reload complete $process")
+    }
+}

@@ -1,0 +1,147 @@
+package io.github.freeform
+
+import android.app.ActivityManager.RunningTaskInfo
+import android.app.ActivityOptions
+import android.graphics.Rect
+import android.view.SurfaceControl
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+
+const val TAG = "Freeform"
+const val FREEFORM = 5
+private val fields = ConcurrentHashMap<Pair<Class<*>, String>, Field>()
+private val methods = ConcurrentHashMap<Triple<Class<*>, String, Int>, Method>()
+
+fun Any.field(name: String): Any? =
+    fields
+        .getOrPut(javaClass to name) {
+            generateSequence(javaClass as Class<*>?) { it.superclass }
+                .flatMap { it.declaredFields.asSequence() }
+                .first { it.name == name }
+                .apply { isAccessible = true }
+        }
+        .get(this)
+
+fun Any.call(name: String, vararg args: Any?): Any? {
+    val type = if (this is Class<*>) this else javaClass
+    val method =
+        methods.getOrPut(Triple(type, name, args.size)) {
+            generateSequence(type as Class<*>?) { it.superclass }
+                .flatMap { it.declaredMethods.asSequence() }
+                .first { it.name == name && it.parameterCount == args.size }
+                .apply { isAccessible = true }
+        }
+    return method.invoke(this, *args)
+}
+
+val RunningTaskInfo.tokenHandle
+    get() = field("token")!!
+val RunningTaskInfo.mode
+    get() = call("getWindowingMode") as Int
+val RunningTaskInfo.standard
+    get() =
+        call("getActivityType") == 1 &&
+            field("displayId") == 0 &&
+            field("userId") == android.os.Process.myUserHandle().call("getIdentifier")
+val RunningTaskInfo.focused
+    get() = field("isFocused") == true
+
+private val organizer by lazy {
+    Class.forName("android.window.WindowOrganizer").getConstructor().newInstance()
+}
+private val wct by lazy { Class.forName("android.window.WindowContainerTransaction") }
+private val disablePip by lazy { wct.methods.find { it.name == "setDisablePip" } }
+private val density by lazy { wct.methods.find { it.name == "setDensityDpi" } }
+private val surfaceCopy by lazy {
+    SurfaceControl::class.java.getConstructor(SurfaceControl::class.java, String::class.java)
+}
+
+fun SurfaceControl.copyForTask() = surfaceCopy.newInstance(this, TAG)
+
+class Change(private val token: Any) {
+    val transaction = wct.getConstructor().newInstance()
+
+    fun bounds(rect: Rect) {
+        transaction.call("setBounds", token, rect)
+    }
+
+    fun dpi(value: Int) {
+        density?.invoke(transaction, token, value)
+    }
+
+    fun mode(value: Int) {
+        transaction.call("setWindowingMode", token, value)
+    }
+
+    fun fullscreenActivities(enabled: Boolean) {
+        // The parent task keeps its actual windowing mode and bounds.
+        transaction.call("setActivityWindowingMode", token, if (enabled) 1 else 0)
+    }
+
+    fun focus(value: Boolean) {
+        transaction.call("setFocusable", token, value)
+    }
+
+    fun top(value: Boolean) {
+        transaction.call("setAlwaysOnTop", token, value)
+    }
+
+    fun order(front: Boolean) {
+        transaction.call("reorder", token, front, front)
+    }
+
+    fun noPip(value: Boolean) {
+        disablePip?.invoke(transaction, token, value)
+    }
+
+    fun remove() {
+        if (android.os.Build.VERSION.SDK_INT >= 37)
+            transaction.call("removeTask", token, true, false)
+        else transaction.call("removeTask", token)
+    }
+
+    fun commit() {
+        organizer.call("applyTransaction", transaction)
+    }
+}
+
+inline fun change(token: Any, block: Change.() -> Unit) = Change(token).apply(block).commit()
+
+val atm by lazy { Class.forName("android.app.ActivityTaskManager").call("getService")!! }
+
+@Suppress("UNCHECKED_CAST")
+fun Windows.recentTasks() =
+    atm.call("getTasks", tasks.size + 10, false, false, 0) as List<RunningTaskInfo>
+
+fun Windows.foreground() =
+    recentTasks().firstOrNull { it.isVisible && it.focused && it.mode == 1 && it.standard }
+
+fun requestedDirection(request: Int?) =
+    when (request) {
+        0,
+        6,
+        8,
+        11 -> 2
+        1,
+        7,
+        9,
+        12 -> 1
+        else -> null
+    }
+
+fun launchFrame(screen: Rect, width: Int, height: Int, landscape: Boolean): Rect {
+    val unit = minOf(screen.width(), screen.height()) / 70f
+    val w = (unit * width).roundToInt()
+    val h = (unit * height).roundToInt()
+    return if (landscape) Rect(0, 0, h, w) else Rect(0, 0, w, h)
+}
+
+fun Rect.captionHeight(density: Float) = minOf((60 * density).roundToInt(), height() / 3)
+
+fun options(rect: Rect) =
+    ActivityOptions.makeBasic().apply {
+        call("setLaunchWindowingMode", FREEFORM)
+        launchBounds = rect
+    }

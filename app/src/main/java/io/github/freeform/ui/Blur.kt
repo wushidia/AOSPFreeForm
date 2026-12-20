@@ -1,0 +1,87 @@
+package io.github.freeform.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurColors
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+val LocalBlurEnabled = staticCompositionLocalOf { true }
+val LocalTopAppBarBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
+val LocalPageBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
+val LocalTopAppBarTitleAlpha = staticCompositionLocalOf<() -> Float> { { 1f } }
+val LocalTopAppBarCenterObstructionStart = compositionLocalOf { Dp.Unspecified }
+val LocalTopBarStartInset = staticCompositionLocalOf<() -> Dp> { { 0.dp } }
+val LocalTopBarExtraTopInset = staticCompositionLocalOf<() -> Dp> { { 0.dp } }
+
+@Composable
+fun Modifier.defaultBlurEffect(backdrop: LayerBackdrop): Modifier = textureBlur(
+    backdrop = backdrop,
+    shape = RectangleShape,
+    blurRadius = 25f,
+    colors = BlurColors(
+        blendColors = listOf(BlendColorEntry(MiuixTheme.colorScheme.surface.copy(0.8f))),
+    ),
+)
+
+@Composable
+fun rememberBlurEnabled(): State<Boolean> =
+    rememberUpdatedState(LocalBlurEnabled.current && isRuntimeShaderSupported())
+
+@Composable
+fun rememberBlurBackdrop(enabled: Boolean = LocalBlurEnabled.current): LayerBackdrop? {
+    if (!enabled || !isRuntimeShaderSupported()) return null
+    return rememberLayerBackdrop(backgroundColor = MiuixTheme.colorScheme.surface)
+}
+
+@Composable
+fun PageBackdropBox(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    if (LocalPageBackdrop.current != null) {
+        Box(modifier = modifier, content = { content() })
+        return
+    }
+    val pageBackdrop = rememberBlurBackdrop()
+    CompositionLocalProvider(LocalPageBackdrop provides pageBackdrop) {
+        Box(
+            modifier = modifier.then(
+                if (pageBackdrop != null) Modifier.layerBackdrop(pageBackdrop) else Modifier,
+            ),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+fun BlurredBar(
+    backdrop: LayerBackdrop?,
+    blurActive: Boolean = rememberBlurEnabled().value,
+    forceTextureBlur: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    CompositionLocalProvider(LocalTopAppBarBackdrop provides backdrop) {
+        Box(
+            modifier = if (blurActive && backdrop != null && forceTextureBlur) {
+                Modifier.defaultBlurEffect(backdrop)
+            } else {
+                Modifier
+            },
+        ) {
+            content()
+        }
+    }
+}

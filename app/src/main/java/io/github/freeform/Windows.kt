@@ -1,0 +1,604 @@
+package io.github.freeform
+
+import android.app.*
+import android.app.ActivityManager.RunningTaskInfo
+import android.content.*
+import android.graphics.*
+import android.os.*
+import android.util.Log
+import android.view.*
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.*
+
+data class Launch(
+    val rect: RectF,
+    val drop: PointF? = null,
+    val icon: Boolean = true,
+    val origin: Origin? = null,
+    val frame: Bitmap? = null,
+    val notification: Boolean = false,
+    val notificationIcon: android.graphics.drawable.Drawable? = null,
+)
+
+class Windows(val app: Application, private val prefs: SharedPreferences, loader: ClassLoader) {
+    val main = Handler(Looper.getMainLooper())
+    val wm = app.getSystemService(WindowManager::class.java)
+    private val keyguard = app.getSystemService(KeyguardManager::class.java)
+    @Volatile var config = Config.load(prefs)
+    val tasks = linkedMapOf<Int, FloatingTask>()
+    val relays = ConcurrentHashMap<Int, ComponentName>()
+
+    fun isRelaySwap(outgoing: Any, incoming: Any): Boolean {
+        val previous = outgoing.call("getActivityComponent") as? ComponentName ?: return false
+        val next = incoming.call("getActivityComponent") as? ComponentName ?: return false
+        if (previous.packageName != next.packageName) return false
+        if (Build.VERSION.SDK_INT >= 37) {
+            val id = outgoing.call("getActivityTransitionInfo")!!.call("getTaskId") as Int
+            return incoming.call("getActivityTransitionInfo")!!.call("getTaskId") == id &&
+                relays.remove(id, previous)
+        }
+        val entry =
+            relays.entries.firstOrNull {
+                it.value == previous &&
+                    transforms[it.key]?.crop?.width() ==
+                        (incoming.call("getEndAbsBounds") as Rect).width()
+            } ?: return false
+        return relays.remove(entry.key, previous)
+    }
+
+    val iconLaunches = ConcurrentHashMap.newKeySet<Int>()
+    val transforms = ConcurrentHashMap<Int, Transform>()
+    val notifications = Notifications(this)
+    val sidebar = Sidebar(this)
+    val split = Split(this, loader)
+    val recents = RecentsBridge(this)
+    private val sources = ConcurrentHashMap<String, Launch>()
+
+    fun iconLaunch(task: RunningTaskInfo): Boolean {
+        if (task.taskId in iconLaunches || notifications.matches(task)) return true
+        val pkg =
+            task.baseActivity?.packageName ?: task.baseIntent.component?.packageName ?: return false
+        return sources[pkg]?.icon == true
+    }
+
+    fun overview() {
+        if (tasks.isEmpty()) return
+        decor.overview()
+        val normals = tasks.values.filter { it.visible && it.mode == Mode.NORMAL && !it.exiting }
+        normals.forEach { it.enterOverview() }
+    }
+
+    fun source(key: Any, rect: RectF, drop: PointF? = null, icon: Boolean = false) {
+        val value = Launch(rect, drop, icon)
+        sources[key.toString()] = value
+        main.postDelayed({ sources.remove(key.toString(), value) }, 3000)
+    }
+
+    val decor = Controls(this)
+    private val pendingMini = mutableMapOf<Int, Any>()
+    var ime = 0
+        private set
+
+    private var keyboardTop = 0
+    val typing
+        get() = keyboardTop != 0 || ime != 0
+
+    private val keyboardMotion = Motion()
+
+    fun keyboard(top: Int) {
+        if (keyboardTop == top) return
+        keyboardTop = top
+        if (tasks.isEmpty()) {
+            ime = top
+            return
+        }
+        val start = if (ime == 0) screen.height() else ime
+        val end = if (top == 0) screen.height() else top
+        keyboardMotion.play(if (top == 0) 180 else 230) { seconds, last ->
+            ime =
+                if (last) top
+                else
+                    mix(
+                            start.toFloat(),
+                            end.toFloat(),
+                            sine(seconds / if (top == 0) .18f else .23f),
+                        )
+                        .roundToInt()
+            tasks.values.forEach {
+                if (it.mode == Mode.NORMAL && (it.info.focused || last)) it.render()
+            }
+        }
+    }
+
+    private var closed = false
+    val density
+        get() = app.resources.displayMetrics.density
+
+    fun dp(n: Int) = (n * density).roundToInt()
+
+    private var metrics = wm.currentWindowMetrics
+    val screen
+        get() = metrics.bounds
+
+    val wideScreen
+        get() = screen.width() > screen.height()
+
+    val dockRight
+        get() = if (wideScreen) config.wideRight else config.right
+
+    val safe: Rect
+        get() {
+
+            val bars =
+                metrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+            return Rect(
+                bars.left + dp(6),
+                bars.top + dp(8),
+                metrics.bounds.width() - bars.right - dp(6),
+                metrics.bounds.height() - bars.bottom - dp(16),
+            )
+        }
+
+    private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        main.removeCallbacks(refresh)
+        main.postDelayed(refresh, 60)
+    }
+    private val refresh = Runnable {
+        val before = config
+        config = Config.load(prefs)
+        if (
+            before.enabled != config.enabled ||
+                before.notification != config.notification ||
+                before.headsUp != config.headsUp ||
+                before.ongoingNotifications != config.ongoingNotifications
+        )
+            notifications.refresh()
+        if (!config.enabled) {
+            recents.clear()
+            split.clear()
+            tasks.values.toList().forEach { it.exit(false, false) }
+        } else if (
+            config.width != before.width ||
+                config.height != before.height ||
+                config.density != before.density
+        ) {
+            tasks.values.forEach { it.reconfigure() }
+        }
+        if (before != config) sidebar.refresh()
+    }
+
+    private val power = app.getSystemService(PowerManager::class.java)
+    private val lockState = KeyguardManager.KeyguardLockedStateListener { locked ->
+        if (!closed) syncOverlays(locked)
+    }
+
+    private fun syncOverlays(locked: Boolean = keyguard.isKeyguardLocked) {
+        if (locked || !power.isInteractive) {
+            recents.clear()
+            sidebar.hide()
+            decor.detach()
+        } else {
+            sidebar.ensure()
+            if (tasks.isNotEmpty() || split.drawing) decor.attach()
+        }
+    }
+
+    private val events =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_CONFIGURATION_CHANGED -> {
+                        val old = screen
+                        metrics = wm.currentWindowMetrics
+                        val rotated =
+                            old.width() != screen.width() || old.height() != screen.height()
+                        if (rotated) {
+                            keyboardMotion.stop()
+                            keyboardTop = 0
+                            ime = 0
+                        }
+                        sidebar.refresh()
+                        tasks.values.forEach { it.reconfigure(rotated) }
+                    }
+                    Intent.ACTION_SCREEN_OFF -> syncOverlays(true)
+                    Intent.ACTION_USER_PRESENT,
+                    Intent.ACTION_SCREEN_ON -> syncOverlays()
+                    Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> sidebar.dismiss()
+                }
+            }
+        }
+
+    fun launchers() =
+        app.packageManager
+            .queryIntentActivities(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
+                0,
+            )
+            .distinctBy { it.activityInfo.packageName }
+            .filter { it.activityInfo.packageName != PACKAGE }
+
+    private val packages =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (sentFromPackage != PACKAGE) return
+                val reply =
+                    intent.getParcelableExtra("result", ResultReceiver::class.java) ?: return
+                val pending = goAsync()
+                java.util.concurrent.ForkJoinPool.commonPool().execute {
+                    try {
+                        val pm = app.packageManager
+                        val list = launchers()
+                        reply.send(
+                            0,
+                            Bundle().apply {
+                                putStringArray(
+                                    "packages",
+                                    list.map { it.activityInfo.packageName }.toTypedArray(),
+                                )
+                                putStringArray(
+                                    "labels",
+                                    list.map { it.loadLabel(pm).toString() }.toTypedArray(),
+                                )
+                                putBooleanArray(
+                                    "system",
+                                    list
+                                        .map {
+                                            it.activityInfo.applicationInfo.flags and
+                                                android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
+                                        }
+                                        .toBooleanArray(),
+                                )
+                                putLongArray(
+                                    "installed",
+                                    list
+                                        .map {
+                                            pm.getPackageInfo(it.activityInfo.packageName, 0)
+                                                .firstInstallTime
+                                        }
+                                        .toLongArray(),
+                                )
+                                putLongArray(
+                                    "updated",
+                                    list
+                                        .map {
+                                            pm.getPackageInfo(it.activityInfo.packageName, 0)
+                                                .lastUpdateTime
+                                        }
+                                        .toLongArray(),
+                                )
+                            },
+                        )
+                    } finally {
+                        pending.finish()
+                    }
+                }
+            }
+        }
+
+    private val external =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (!active()) return
+                val pkg = intent.getStringExtra("package") ?: return
+                val r = dp(24).toFloat()
+                val origin = RectF(-r, -r, r, r)
+                origin.offset(safe.exactCenterX(), safe.exactCenterY())
+                launch(pkg, origin)
+            }
+        }
+
+    fun start(saved: ArrayList<Bundle>?) {
+        keyguard.addKeyguardLockedStateListener(app.mainExecutor, lockState)
+        recents.start()
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        app.registerReceiver(external, IntentFilter(OPEN), Context.RECEIVER_EXPORTED)
+        app.registerReceiver(packages, IntentFilter(APP_LIST), Context.RECEIVER_EXPORTED)
+        app.registerReceiver(
+            events,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_CONFIGURATION_CHANGED)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
+            },
+            Context.RECEIVER_NOT_EXPORTED,
+        )
+        main.post {
+            saved?.forEach { b ->
+                val task = b.getParcelable("info", RunningTaskInfo::class.java)!!
+                val leash = b.getParcelable("leash", SurfaceControl::class.java)!!
+                if (leash.isValid) appear(task, leash, b)
+            }
+            syncOverlays()
+        }
+    }
+
+    fun detach(): ArrayList<Bundle> {
+        closed = true
+        keyguard.removeKeyguardLockedStateListener(lockState)
+        keyboardMotion.stop()
+        recents.detach()
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+        app.unregisterReceiver(external)
+        app.unregisterReceiver(packages)
+        app.unregisterReceiver(events)
+        main.removeCallbacksAndMessages(null)
+        notifications.detach()
+        split.clear()
+        sidebar.hide()
+        decor.detach()
+        val saved = ArrayList(tasks.values.toList().map { it.save() })
+        return saved
+    }
+
+    fun active() = config.enabled && power.isInteractive && !keyguard.isKeyguardLocked
+
+    fun accepts(task: RunningTaskInfo) = config.enabled && task.mode == FREEFORM && task.standard
+
+    fun appear(info: RunningTaskInfo, leash: SurfaceControl, saved: Bundle? = null) {
+        if (closed || !leash.isValid || !accepts(info)) {
+            leash.release()
+            return
+        }
+        val id = info.taskId
+        val existing = tasks[id]
+        if (existing != null && existing.token == info.tokenHandle) {
+            existing.leash.release()
+            existing.leash = leash
+            if (active()) decor.attach()
+            existing.render()
+            return
+        }
+        existing?.dispose()
+        val mini = pendingMini.remove(id) == info.tokenHandle
+        val task = FloatingTask(this, info, leash)
+        tasks[id] = task
+        if (iconLaunch(info)) iconLaunches.add(id)
+        val src =
+            notifications.take(info)
+                ?: sources.remove(id.toString())
+                ?: (info.baseActivity ?: info.baseIntent.component)?.let {
+                    sources.remove(it.packageName)
+                }
+        task.begin(mini, saved, src)
+        if (saved == null && task.mode == Mode.NORMAL && !info.focused)
+            atm.call("setFocusedTask", id)
+        decor.attach()
+        recents.appeared(task)
+        Log.i(TAG, "task $id appeared ${task.mode} ${task.box}")
+    }
+
+    fun vanish(info: RunningTaskInfo) {
+        val task = tasks[info.taskId] ?: return
+        if (task.token != info.tokenHandle) return
+        task.dispose()
+        // A launcher can move the existing task to fullscreen before Shell sees the reopen.
+        val live =
+            recentTasks().firstOrNull { it.taskId == task.id && it.tokenHandle == task.token }
+        if (live != null && live.mode != FREEFORM) {
+            change(task.token) {
+                focus(true)
+                top(false)
+                noPip(false)
+                fullscreenActivities(false)
+                dpi(0)
+            }
+        }
+        Log.i(TAG, "task ${info.taskId} left freeform")
+    }
+
+    fun update(info: RunningTaskInfo) {
+        val task = tasks[info.taskId] ?: return
+        if (task.token != info.tokenHandle || task.exiting) return
+        if (notifications.matches(info)) notifications.take(info)
+        val wasVisible = task.info.isVisible
+        val changedPage =
+            task.info.topActivity != info.topActivity ||
+                task.info.numActivities != info.numActivities
+        task.info = info
+        if (!wasVisible && info.isVisible) recents.visible(task)
+        task.caption.focus(info.isVisible && info.focused && task.mode == Mode.NORMAL)
+        if (info.mode != FREEFORM) {
+            vanish(info)
+            return
+        }
+        // WindowOrganizer applies the override only to activities already in the task.
+        if (changedPage) change(task.token) { fullscreenActivities(true) }
+        if (
+            info.isVisible &&
+                info.topActivity != null &&
+                info.topActivity != info.baseIntent.component
+        )
+            task.revealShare()
+        if (
+            info.isVisible &&
+                info.focused &&
+                task.mode == Mode.NORMAL &&
+                tasks.values.last() !== task
+        )
+            raise(task, false)
+        if (!wasVisible && info.isVisible && task.mode == Mode.PINNED && task.settled())
+            task.restore()
+        else task.render()
+    }
+
+    // The default Shell handler may rewrite the leash after the decor callbacks.
+    private val syncSurfaces = Runnable {
+        tasks.values.forEach { t ->
+            if (!t.exiting && !t.moving) {
+                t.render()
+                if (t.mode == Mode.MINI) t.releaseFocus()
+            }
+        }
+    }
+
+    fun afterTransition() {
+        sidebar.ensure()
+        split.refresh()
+        if (tasks.isEmpty()) return
+        if (active()) decor.attach()
+        main.removeCallbacks(syncSurfaces)
+        main.postDelayed(syncSurfaces, 32)
+    }
+
+    fun transition(info: RunningTaskInfo, opening: Boolean) {
+        val task = tasks[info.taskId] ?: return
+        if (task.token != info.tokenHandle || task.exiting) return
+        if (opening && task.settled() && task.mode != Mode.NORMAL) task.restore() else task.render()
+    }
+
+    fun raise(task: FloatingTask, reorder: Boolean = true) {
+        tasks.remove(task.id)
+        tasks[task.id] = task
+        if (reorder && task.mode == Mode.NORMAL && !task.info.focused)
+            atm.call("setFocusedTask", task.id)
+        tasks.values.forEach { it.render() }
+    }
+
+    fun initialScale(w: Int, h: Int): Float {
+        val base = if (w > h && screen.height() > screen.width()) .5899f else .7f
+        return min(base, min(safe.width().toFloat() / w, safe.height().toFloat() / h))
+    }
+
+    fun launchBounds(landscape: Boolean = false): Rect {
+        val short = min(screen.width(), screen.height())
+        val frame = launchFrame(screen, config.width, config.height, landscape)
+        val w = frame.width()
+        val h = frame.height()
+        val s = initialScale(w, h)
+        val area = safe
+        val extra = (area.width() - (w * s).roundToInt()).coerceAtLeast(0)
+        val inset = min(dp(if (config.sidebar) 26 else 6), extra / 2)
+        val x =
+            when {
+                !wideScreen -> area.left + extra / 2
+                dockRight -> area.right - inset - (w * s).roundToInt()
+                else -> area.left + inset
+            }
+        val y =
+            if (screen.width() > screen.height()) area.centerY() - (h * s / 2).roundToInt()
+            else
+                min(
+                    area.top + (short * .105f).roundToInt() + dp(16),
+                    area.bottom - (h * s).roundToInt(),
+                )
+        return Rect(x, y, x + w, y + h)
+    }
+
+    fun contentBounds(frame: Rect): Rect {
+        return Rect(frame).apply {
+            // Fullscreen clients may clip reported bounds at the display edge.
+            // The leash positions the window independently of this logical origin.
+            offsetTo(
+                min(left, max(0, screen.width() - width())),
+                min(top, max(0, screen.height() - height())),
+            )
+        }
+    }
+
+    fun launchOptions(orientation: Int? = null): ActivityOptions {
+        return options(contentBounds(launchBounds(requestedDirection(orientation) == 2)))
+    }
+
+    fun collapse() {
+        app.getSystemService("statusbar")!!.call("collapsePanels")
+    }
+
+    fun launch(pkg: String, rect: RectF, drop: PointF? = null) {
+        val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == pkg }
+        if (open != null) {
+            open.restore()
+            return
+        }
+        val current = foreground()
+        if (current != null && current.baseActivity?.packageName == pkg) {
+            convert(
+                current,
+                Launch(RectF(screen), drop, false, Origin.FULL, taskSnapshot(current.taskId)),
+            )
+            return
+        }
+        val launcher =
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+        val entry =
+            app.packageManager
+                .queryIntentActivities(launcher, 0)
+                .firstOrNull { it.activityInfo.exported && it.activityInfo.permission == null }
+                ?.activityInfo ?: return
+        val intent = launcher.setClassName(pkg, entry.name)
+        source(pkg, rect, drop, true)
+        // Only the icon-to-window spring should write scale during a sidebar launch.
+        app.startActivity(
+            intent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            ),
+            launchOptions(entry.screenOrientation).toBundle(),
+        )
+    }
+
+    fun convert(target: RunningTaskInfo, source: Launch) {
+        val id = target.taskId
+        val key = id.toString()
+        sources[key] = source
+        if (source.origin == Origin.HOT) pendingMini[id] = target.tokenHandle
+        main.postDelayed(
+            {
+                if (sources.remove(key, source)) {
+                    pendingMini.remove(id)
+                    recents.clear()
+                }
+            },
+            1800,
+        )
+        val bounds = contentBounds(frameFor(target))
+        recents.hold(source) {
+            // Quickstep already animated this task. Starting it from Recents would
+            // put Shell's unscaled CHANGE snapshot above the mini for a second time.
+            val resize = if (source.origin == Origin.HOT) recents.resizeSignal(target) else null
+            change(target.tokenHandle) {
+                bounds(bounds)
+                mode(FREEFORM)
+                fullscreenActivities(true)
+                top(true)
+                noPip(true)
+                if (resize != null) {
+                    focus(false)
+                    order(true)
+                    transaction.call("setBoundsChangeTransaction", target.tokenHandle, resize)
+                }
+            }
+            resize?.close()
+        }
+    }
+
+    fun frameFor(task: RunningTaskInfo): Rect {
+        val orientation =
+            (task.field("topActivityInfo") as? android.content.pm.ActivityInfo)?.screenOrientation
+        return launchBounds(requestedDirection(orientation) == 2)
+    }
+
+    fun shrink() {
+        val target = foreground()
+        collapse()
+        if (target == null) return
+        main.postDelayed(
+            {
+                if (!active() || foreground()?.tokenHandle != target.tokenHandle) return@postDelayed
+                pendingMini[target.taskId] = target.tokenHandle
+                main.postDelayed({ pendingMini.remove(target.taskId) }, 2000)
+                atm.call(
+                    "startActivityFromRecents",
+                    target.taskId,
+                    launchOptions().toBundle(),
+                )
+            },
+            180,
+        )
+    }
+}

@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application' version '9.5.3'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0'
+}
+android {
+    namespace 'io.github.freeform'
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
+    defaultConfig {
+        applicationId 'io.github.freeform'
+        minSdk = 36
+        targetSdk = 37
+        versionCode = 1
+        versionName = '1.0.0'
+    }
+    def releasePassword = rootProject.file('.signing/password')
+    signingConfigs {
+        release {
+            if (releasePassword.isFile()) {
+                storeFile rootProject.file('.signing/release.jks')
+                storePassword releasePassword.text.trim()
+                keyAlias 'freeform'
+                keyPassword storePassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (releasePassword.isFile()) signingConfig signingConfigs.release
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+    buildFeatures { compose true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging.resources.merges += 'META-INF/xposed/*'
+}
+dependencies {
+    compileOnly 'io.github.libxposed:api:102.0.0'
+    implementation 'io.github.libxposed:service:102.0.0'
+    implementation platform('androidx.compose:compose-bom:2026.11.01')
+    implementation 'androidx.activity:activity-compose:1.13.0'
+    implementation 'androidx.compose.material:material-icons-extended:1.7.8'
+    implementation 'com.airbnb.android:lottie-compose:6.6.10'
+    implementation 'top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-material-android:0.9.5-rc06'
+}

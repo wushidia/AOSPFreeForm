@@ -1,0 +1,5 @@
+-keep class io.github.freeform.Entry { *; }
+-keep class io.github.freeform.MiniTile { *; }
+-keep class io.github.freeform.MainActivity { *; }
+-keep class io.github.libxposed.service.XposedProvider { *; }
+-dontwarn javax.annotation.Nullable
