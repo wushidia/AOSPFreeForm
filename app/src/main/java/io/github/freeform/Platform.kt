@@ -3,6 +3,8 @@ package io.github.freeform
 import android.app.ActivityManager.RunningTaskInfo
 import android.app.ActivityOptions
 import android.graphics.Rect
+import android.os.Binder
+import android.os.Parcel
 import android.view.SurfaceControl
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -100,6 +102,32 @@ class Change(private val token: Any) {
         if (android.os.Build.VERSION.SDK_INT >= 37)
             transaction.call("removeTask", token, true, false)
         else transaction.call("removeTask", token)
+    }
+
+    // IWindowContainerTransactionCallback has one method on Android 16 and 17.
+    // Use the organizer's BLAST sync group so a relaunched activity can replace
+    // its old window before we present the new surface.
+    fun commitWithFrame(ready: (SurfaceControl.Transaction) -> Unit) {
+        val name = "android.window.IWindowContainerTransactionCallback"
+        val callback =
+            object : Binder() {
+                override fun onTransact(
+                    code: Int,
+                    data: Parcel,
+                    reply: Parcel?,
+                    flags: Int,
+                ): Boolean {
+                    if (code != FIRST_CALL_TRANSACTION)
+                        return super.onTransact(code, data, reply, flags)
+                    data.enforceInterface(name)
+                    data.readInt() // sync id
+                    ready(data.readTypedObject(SurfaceControl.Transaction.CREATOR)!!)
+                    return true
+                }
+            }
+        val stub = Class.forName("$name\$Stub")
+        val controller = organizer.javaClass.call("getWindowOrganizerController")!!
+        controller.call("applySyncTransaction", transaction, stub.call("asInterface", callback))
     }
 
     fun commit() {

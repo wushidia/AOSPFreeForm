@@ -13,9 +13,10 @@ private val loginEntry =
 // Only the task's metadata copy carries this identifier. The receiving
 // Activity keeps the original Intent, including any caller-defined identifier.
 const val PANEL_ID = "$PACKAGE.panel"
+const val SHARE_RELAY_ID = "$PACKAGE.shareRelay"
 
 val Intent.temporaryWindow: Boolean
-    get() = identifier == PANEL_ID
+    get() = identifier == PANEL_ID || identifier == SHARE_RELAY_ID
 
 val Intent.shareRequest: Boolean
     get() = action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE

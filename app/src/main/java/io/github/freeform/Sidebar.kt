@@ -2,6 +2,7 @@ package io.github.freeform
 
 import android.content.*
 import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import android.graphics.*
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -36,16 +37,24 @@ fun Windows.layout(name: String, width: Int, height: Int, x: Int = 0, y: Int = 0
         }
 }
 
-private class Symbol(ctx: Context, var kind: String) : View(ctx) {
+private class SidebarColors(val night: Boolean) {
+    val glass = if (night) 0xd426272b.toInt() else 0xbaffffff.toInt()
+    val surface = if (night) 0xfa26272b.toInt() else 0xf5f5f5f5.toInt()
+    val control = if (night) 0x20ffffff else 0x16000000
+    val more = if (night) 0x36ffffff else 0x49232225
+    val content = if (night) 0xfff1f1f4.toInt() else 0xff282828.toInt()
+    val hint = if (night) 0xabffffff.toInt() else 0x77000000
+    val handle = if (night) 0xccaeb0b6.toInt() else 0xcc858585.toInt()
+}
+
+private class Symbol(ctx: Context, var kind: String, private val tint: Int) : View(ctx) {
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
 
     override fun onDraw(c: Canvas) {
         c.translate(width / 2f, height / 2f)
         val d = resources.displayMetrics.density
         c.scale(d, d)
-        pen.color =
-            if (kind == "grid" || kind == "right" || kind == "left") Color.WHITE
-            else 0xff272829.toInt()
+        pen.color = tint
         pen.style = Paint.Style.STROKE
         pen.strokeWidth = 1.8f
         when (kind) {
@@ -79,6 +88,7 @@ private class Symbol(ctx: Context, var kind: String) : View(ctx) {
 
 class Sidebar(private val host: Windows) {
     private val ctx = host.app
+    private var colors = SidebarColors(ctx.resources.configuration.isNightModeActive)
     private val wm = host.wm
     private val pm = ctx.packageManager
     private val transform = Motion()
@@ -124,6 +134,13 @@ class Sidebar(private val host: Windows) {
 
     private fun dp(n: Int) = host.dp(n)
 
+    private val scale
+        get() = host.viewport?.let { it.height() / host.screen.height() } ?: 1f
+
+    private fun MotionEvent.logicalX() = (rawX - (host.viewport?.left ?: 0f)) / scale
+
+    private fun MotionEvent.logicalY() = (rawY - (host.viewport?.top ?: 0f)) / scale
+
     private fun shape(color: Int, r: Int) =
         GradientDrawable().apply {
             setColor(color)
@@ -133,13 +150,25 @@ class Sidebar(private val host: Windows) {
     private fun glass(view: View) {
         val root = view.call("getViewRootImpl")!!
         val blur = root.call("createBackgroundBlurDrawable") as Drawable
-        blur.call("setBlurRadius", dp(42))
+        blur.call("setBlurRadius", blurRadius(view.alpha))
         blur.call("setCornerRadius", dp(20).toFloat())
-        blur.call(
-            "setColor",
-            if (wm.isCrossWindowBlurEnabled) 0xbaffffff.toInt() else 0xf5f5f5f5.toInt(),
-        )
+        blur.call("setColor", if (wm.isCrossWindowBlurEnabled) colors.glass else colors.surface)
         view.background = blur
+    }
+
+    // Cross-window blur is composited separately. Reduce its radius faster
+    // than opacity so even the last faint frame has a sharp background.
+    private fun blurRadius(alpha: Float) = (dp(42) * alpha * alpha).roundToInt()
+
+    private fun View.fadeTo(value: Float) {
+        alpha = value.coerceIn(0f, 1f)
+        if (background !is GradientDrawable) background?.call("setBlurRadius", blurRadius(alpha))
+    }
+
+    private fun drawerProgress(value: Float) {
+        drawer.fadeTo(value)
+        drawer.scaleX = .82f + .18f * drawer.alpha
+        drawer.scaleY = .94f + .06f * drawer.alpha
     }
 
     private val travel
@@ -154,6 +183,27 @@ class Sidebar(private val host: Windows) {
         handleRect.set(x.toFloat(), y.toFloat(), x + dp(30).toFloat(), y + dp(105).toFloat())
     }
 
+    private fun positionHandle(lp: LayoutParams) {
+        val area = host.viewport
+        lp.width = (handleRect.width() * scale).roundToInt()
+        lp.height = (handleRect.height() * scale).roundToInt()
+        lp.x =
+            if (right) (area?.right?.roundToInt() ?: host.screen.width()) - lp.width
+            else area?.left?.roundToInt() ?: 0
+        lp.y = ((area?.top ?: 0f) + handleRect.top * scale).roundToInt()
+    }
+
+    fun resizeHandle() {
+        val bar = handle ?: return
+        val lp = bar.layoutParams as LayoutParams
+        positionHandle(lp)
+        val content = bar.getChildAt(0)
+        content.scaleX = scale
+        content.scaleY = scale
+        wm.updateViewLayout(bar, lp)
+        bar.systemGestureExclusionRects = listOf(Rect(0, 0, lp.width, lp.height))
+    }
+
     private fun align(stroke: View) {
         val half = stroke.layoutParams.height / 2f
         stroke.translationY =
@@ -164,27 +214,57 @@ class Sidebar(private val host: Windows) {
         if (handle == null && host.config.sidebar && host.active()) refresh()
     }
 
+    private fun updateColors(config: Configuration) {
+        if (colors.night == config.isNightModeActive) return
+        colors = SidebarColors(config.isNightModeActive)
+        iconCache.evictAll()
+        (line?.background as? GradientDrawable)?.setColor(colors.handle)
+    }
+
     fun refresh() {
         hide()
         val cfg = host.config
         if (!host.active() || !cfg.sidebar) return
+        updateColors(ctx.resources.configuration)
         val wide = host.wideScreen
         right = host.dockRight
         position = if (wide) cfg.widePosition else cfg.position
         place()
-        val bar = FrameLayout(ctx)
+        // The configuration broadcast can precede the SystemUI resource update.
+        val bar =
+            object : FrameLayout(ctx) {
+                override fun onConfigurationChanged(newConfig: Configuration) {
+                    super.onConfigurationChanged(newConfig)
+                    updateColors(newConfig)
+                }
+            }
         val stroke = View(ctx)
-        val fill = shape(0xcc858585.toInt(), 2)
+        val fill = shape(colors.handle, 2)
         stroke.background = fill
-        bar.addView(
+        // WMS computes back-gesture exclusion before the one-handed transform.
+        // Place just the handle in display space so its input and exclusion
+        // share one rectangle. The drawer stays in the scaled display area.
+        val viewport = host.viewport
+        val content =
+            if (viewport == null) bar
+            else
+                FrameLayout(ctx).apply {
+                    pivotX = 0f
+                    pivotY = 0f
+                    scaleX = this@Sidebar.scale
+                    scaleY = this@Sidebar.scale
+                    bar.addView(this, dp(30), dp(105))
+                }
+        content.addView(
             stroke,
             FrameLayout.LayoutParams(dp(3), dp(62), Gravity.CENTER_VERTICAL or Gravity.LEFT),
         )
         line = stroke
         align(stroke)
         stroke.translationX = dp(if (right) 22 else 5).toFloat()
-        val lp =
-            host.layout("Sidebar", dp(30), dp(105), handleRect.left.toInt(), handleRect.top.toInt())
+        val lp = host.layout("Sidebar", dp(30), dp(105))
+        if (viewport != null) lp.type = NAVIGATION_PANEL
+        positionHandle(lp)
         var x = 0f
         var y = 0f
         var moved = false
@@ -196,7 +276,8 @@ class Sidebar(private val host: Windows) {
             val fromA = stroke.alpha
             val toW = if (wide) 28.31f * host.density else dp(3).toFloat()
             val toH = if (wide) 72.59f * host.density else dp(62).toFloat()
-            val toX = if (wide) (lp.width - toW) / 2 else dp(if (right) 22 else 5).toFloat()
+            val toX =
+                if (wide) (handleRect.width() - toW) / 2 else dp(if (right) 22 else 5).toFloat()
             stroke.scaleY = 1f
             pull.play(320) { s, end ->
                 val f = if (end) 1f else spring(s, .9f, if (wide) .2f else .3f)
@@ -222,8 +303,8 @@ class Sidebar(private val host: Windows) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     if (panel != null) return@setOnTouchListener false
-                    x = e.rawX
-                    y = e.rawY
+                    x = e.logicalX()
+                    y = e.logicalY()
                     moved = false
                     opened = false
                     pull.stop()
@@ -240,24 +321,24 @@ class Sidebar(private val host: Windows) {
                     bar.postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (e.rawX - x) * (if (right) -1 else 1)
+                    val px = e.logicalX()
+                    val py = e.logicalY()
+                    val dx = (px - x) * (if (right) -1 else 1)
                     if (moved) {
-                        right = e.rawX >= host.screen.centerX()
-                        position =
-                            ((e.rawY - dp(62) / 2f) * 100 / travel).roundToInt().coerceIn(0, 100)
+                        right = px >= host.screen.centerX()
+                        position = ((py - dp(62) / 2f) * 100 / travel).roundToInt().coerceIn(0, 100)
                         place()
                         align(stroke)
-                        lp.x = handleRect.left.toInt()
-                        lp.y = handleRect.top.toInt()
+                        positionHandle(lp)
                         wm.updateViewLayout(bar, lp)
                     } else if (!opened) {
-                        if (hypot(dx, e.rawY - y) > ViewConfiguration.get(ctx).scaledTouchSlop)
+                        if (hypot(dx, py - y) > ViewConfiguration.get(ctx).scaledTouchSlop)
                             bar.removeCallbacks(hold)
                         val f = (dx / dp(26)).coerceIn(0f, 1f)
                         stroke.translationX =
                             dp(if (right) 22 else 5) + dp(8) * f * (if (right) -1 else 1)
                         stroke.scaleY = 1 + .036f * f
-                        if (f >= 1 && dx > abs(e.rawY - y)) {
+                        if (f >= 1 && dx > abs(py - y)) {
                             opened = true
                             show()
                         }
@@ -317,8 +398,6 @@ class Sidebar(private val host: Windows) {
         val start = rail.alpha
         val drawerStart = drawer.alpha
         val fill = morphLine.background as GradientDrawable
-        rail.animate().cancel()
-        drawer.animate().cancel()
         stroke.alpha = 0f
         transform.play(if (open) 635 else 313, { if (!open) removePanel() }) { s, done ->
             val p = if (done) 1f else spring(s, .9f, .30f)
@@ -335,7 +414,7 @@ class Sidebar(private val host: Windows) {
             rail.scaleX = w / railWidth
             rail.scaleY = h / railHeight
             val a = if (done) 1f else spring(s, .9f, .20f).coerceIn(0f, 1f)
-            rail.alpha = mix(start, if (open) 1f else 0f, a)
+            rail.fadeTo(mix(start, if (open) 1f else 0f, a))
             morphLine.x = left
             morphLine.y = top
             morphLine.alpha = 1 - rail.alpha
@@ -345,12 +424,13 @@ class Sidebar(private val host: Windows) {
                     this.height = h.roundToInt()
                 }
             fill.cornerRadius = min(w / 2, dp(20).toFloat())
-            if (!open) drawer.alpha = drawerStart * (1 - a)
+            if (!open && drawerStart > 0f) drawerProgress(drawerStart * (1 - a))
         }
     }
 
     private fun show() {
         if (panel != null || !host.active()) return
+        updateColors(ctx.resources.configuration)
         val root = FrameLayout(ctx)
         panel = root
         returning = false
@@ -365,7 +445,7 @@ class Sidebar(private val host: Windows) {
                 pivotY = 0f
                 setPadding(0, dp(6), 0, dp(10))
                 alpha = 0f
-                background = shape(0xeaffffff.toInt(), 20)
+                background = shape(colors.surface, 20)
                 clipToOutline = true
             }
         list = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -378,15 +458,15 @@ class Sidebar(private val host: Windows) {
             }
         rail.addView(scroller, LinearLayout.LayoutParams(-1, 0, 1f))
         more =
-            Symbol(ctx, "grid").apply {
+            Symbol(ctx, "grid", Color.WHITE).apply {
                 contentDescription = "全部应用"
-                background = shape(0x49232225, 13)
+                background = shape(colors.more, 13)
                 setOnClickListener { toggleGrid(!gridOpen) }
             }
         rail.addView(more, dp(45), dp(45))
         buildList()
         drawer = buildDrawer()
-        morphLine = View(ctx).apply { background = shape(0xcc858585.toInt(), 2) }
+        morphLine = View(ctx).apply { background = shape(colors.handle, 2) }
         root.addView(morphLine, dp(3), dp(62))
         root.addView(rail, railWidth, railHeight)
         root.addView(drawer, drawerWidth, railHeight)
@@ -408,6 +488,8 @@ class Sidebar(private val host: Windows) {
         val lp = host.layout("Apps", -1, -1)
         lp.softInputMode = LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         wm.addView(root, lp)
+        // The unscaled handle sits above the scaled application overlays.
+        if (host.viewport != null) handle?.visibility = View.INVISIBLE
         root.post {
             if (root !== panel) return@post
             glass(rail)
@@ -448,17 +530,17 @@ class Sidebar(private val host: Windows) {
         val field =
             LinearLayout(ctx).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                background = shape(0x14000000, 22)
+                background = shape(colors.control, 22)
                 setPadding(dp(7), 0, dp(6), 0)
             }
-        field.addView(Symbol(ctx, "search"), dp(34), dp(42))
+        field.addView(Symbol(ctx, "search", colors.content), dp(34), dp(42))
         search =
             EditText(ctx).apply {
                 background = null
                 hint = "搜索应用"
                 textSize = 14f
-                setTextColor(Color.BLACK)
-                setHintTextColor(0x77000000)
+                setTextColor(colors.content)
+                setHintTextColor(colors.hint)
                 setSingleLine()
                 setPadding(0, 0, 0, 0)
                 setOnTouchListener { _, e ->
@@ -503,8 +585,8 @@ class Sidebar(private val host: Windows) {
         field.addView(search, -1, -1)
         top.addView(field, LinearLayout.LayoutParams(0, -1, 1f))
         pencil =
-            Symbol(ctx, "edit").apply {
-                background = shape(0x16000000, 22)
+            Symbol(ctx, "edit", colors.content).apply {
+                background = shape(colors.control, 22)
                 contentDescription = "编辑"
                 setOnClickListener {
                     editing = !editing
@@ -524,7 +606,7 @@ class Sidebar(private val host: Windows) {
                 textSize = 13f
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12), 0, 0, 0)
-                setTextColor(0xff2e3033.toInt())
+                setTextColor(colors.content)
             },
             -1,
             dp(36),
@@ -666,9 +748,7 @@ class Sidebar(private val host: Windows) {
         val a = drawer.alpha
         expand.play(360, { if (!open) drawer.visibility = View.INVISIBLE }) { s, end ->
             val f = if (end) 1f else spring(s, .95f, .31f)
-            drawer.alpha = mix(a, if (open) 1f else 0f, f)
-            drawer.scaleX = .82f + .18f * drawer.alpha
-            drawer.scaleY = .94f + .06f * drawer.alpha
+            drawerProgress(mix(a, if (open) 1f else 0f, f))
         }
     }
 
@@ -685,7 +765,7 @@ class Sidebar(private val host: Windows) {
                 setPadding(dp(3), 0, dp(3), 0)
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER
-                setTextColor(0xff282828.toInt())
+                setTextColor(colors.content)
             }
         private val badge =
             TextView(ctx).apply {
@@ -756,7 +836,7 @@ class Sidebar(private val host: Windows) {
                 val card =
                     LinearLayout(ctx).apply {
                         orientation = LinearLayout.VERTICAL
-                        background = shape(0xf4ffffff.toInt(), 18)
+                        background = shape(colors.surface, 18)
                         gravity = Gravity.CENTER
                         elevation = dp(10).toFloat()
                         addView(
@@ -770,7 +850,7 @@ class Sidebar(private val host: Windows) {
                             TextView(ctx).apply {
                                 text = "小窗"
                                 textSize = 13f
-                                setTextColor(Color.DKGRAY)
+                                setTextColor(colors.content)
                                 gravity = Gravity.CENTER
                             },
                             -1,
@@ -782,21 +862,26 @@ class Sidebar(private val host: Windows) {
                 card.y = src.centerY() - dp(65)
                 panel!!.addView(card, dp(96), dp(130))
                 drag = card
-                rail.animate().alpha(.25f).setDuration(150).start()
-                drawer.animate().alpha(0f).setDuration(150).start()
+                val start = drawer.alpha
+                expand.play(150) { s, end ->
+                    val f = if (end) 1f else sine(s / .15f)
+                    rail.fadeTo(mix(1f, .25f, f))
+                    drawerProgress(start * (1 - f))
+                }
                 true
             }
             setOnTouchListener { _, e ->
                 val card = drag ?: return@setOnTouchListener false
-                card.x = e.rawX - dp(48)
-                card.y = e.rawY - dp(65)
+                val x = e.logicalX()
+                val y = e.logicalY()
+                card.x = x - dp(48)
+                card.y = y - dp(65)
                 if (
                     e.actionMasked == MotionEvent.ACTION_UP ||
                         e.actionMasked == MotionEvent.ACTION_CANCEL
                 ) {
                     val src = RectF(card.x, card.y, card.x + dp(96), card.y + dp(130))
-                    if (e.actionMasked == MotionEvent.ACTION_UP)
-                        host.launch(pkg, src, PointF(e.rawX, e.rawY))
+                    if (e.actionMasked == MotionEvent.ACTION_UP) host.launch(pkg, src, PointF(x, y))
                     host.main.post { removePanel() }
                 }
                 true
@@ -822,6 +907,7 @@ class Sidebar(private val host: Windows) {
             scaleY = 1f
             alpha = 1f
         }
+        handle?.visibility = View.VISIBLE
         wm.removeViewImmediate(root)
         root.removeAllViews()
         list.removeAllViews()

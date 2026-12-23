@@ -7,6 +7,7 @@ import android.graphics.*
 import android.os.*
 import android.util.Log
 import android.view.*
+import io.github.libxposed.api.XposedModule
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.*
 
@@ -20,30 +21,41 @@ data class Launch(
     val notificationIcon: android.graphics.drawable.Drawable? = null,
 )
 
+class Relay(val component: ComponentName, val caption: TaskCaption)
+
+internal const val NAVIGATION_PANEL = 2024 // TYPE_NAVIGATION_BAR_PANEL
+
 class Windows(val app: Application, private val prefs: SharedPreferences, loader: ClassLoader) {
     val main = Handler(Looper.getMainLooper())
     val wm = app.getSystemService(WindowManager::class.java)
     private val keyguard = app.getSystemService(KeyguardManager::class.java)
     @Volatile var config = Config.load(prefs)
     val tasks = linkedMapOf<Int, FloatingTask>()
-    val relays = ConcurrentHashMap<Int, ComponentName>()
+    val relays = ConcurrentHashMap<Int, Relay>()
 
-    fun isRelaySwap(outgoing: Any, incoming: Any): Boolean {
-        val previous = outgoing.call("getActivityComponent") as? ComponentName ?: return false
-        val next = incoming.call("getActivityComponent") as? ComponentName ?: return false
-        if (previous.packageName != next.packageName) return false
-        if (Build.VERSION.SDK_INT >= 37) {
-            val id = outgoing.call("getActivityTransitionInfo")!!.call("getTaskId") as Int
-            return incoming.call("getActivityTransitionInfo")!!.call("getTaskId") == id &&
-                relays.remove(id, previous)
-        }
-        val entry =
-            relays.entries.firstOrNull {
-                it.value == previous &&
-                    transforms[it.key]?.crop?.width() ==
-                        (incoming.call("getEndAbsBounds") as Rect).width()
-            } ?: return false
-        return relays.remove(entry.key, previous)
+    fun takeRelay(outgoing: Any, incoming: Any): TaskCaption? {
+        val previous = outgoing.call("getActivityComponent") as? ComponentName ?: return null
+        val next = incoming.call("getActivityComponent") as? ComponentName ?: return null
+        if (previous.packageName != next.packageName) return null
+        val id =
+            if (Build.VERSION.SDK_INT >= 37) {
+                val task = outgoing.call("getActivityTransitionInfo")!!.call("getTaskId") as Int
+                if (incoming.call("getActivityTransitionInfo")!!.call("getTaskId") != task)
+                    return null
+                task
+            } else {
+                relays.entries
+                    .firstOrNull {
+                        it.value.component == previous &&
+                            transforms[it.key]?.crop?.width() ==
+                                (incoming.call("getEndAbsBounds") as Rect).width()
+                    }
+                    ?.key ?: return null
+            }
+        val relay = relays[id] ?: return null
+        if (relay.component != previous) return null
+        relays.remove(id, relay)
+        return relay.caption
     }
 
     val iconLaunches = ConcurrentHashMap.newKeySet<Int>()
@@ -55,7 +67,12 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     private val sources = ConcurrentHashMap<String, Launch>()
 
     fun iconLaunch(task: RunningTaskInfo): Boolean {
-        if (task.taskId in iconLaunches || notifications.matches(task)) return true
+        if (
+            task.taskId in iconLaunches ||
+                sources[task.taskId.toString()]?.icon == true ||
+                notifications.matches(task)
+        )
+            return true
         val pkg =
             task.baseActivity?.packageName ?: task.baseIntent.component?.packageName ?: return false
         return sources[pkg]?.icon == true
@@ -119,6 +136,54 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     private var metrics = wm.currentWindowMetrics
     val screen
         get() = metrics.bounds
+
+    var viewport: RectF? = null
+        private set
+
+    fun observeViewport(entry: XposedModule) {
+        val global = Class.forName("android.view.WindowManagerGlobal")
+        val manager = global.call("getInstance")!!
+        // The unscaled navigation panel fills the gap beside the one-handed
+        // display. Its actual bounds include live resizing and side changes.
+        fun bounds(lp: WindowManager.LayoutParams): RectF? {
+            if (lp.type != NAVIGATION_PANEL || lp.y <= 0) return null
+            val w = screen.width()
+            val h = screen.height()
+            if (lp.y + lp.height != h || (lp.x != 0 && lp.x + lp.width != w)) return null
+            val gap = w * lp.y.toFloat() / h
+            if (lp.width != gap.roundToInt()) return null
+            val left = if (lp.x == 0) gap else 0f
+            return RectF(left, lp.y.toFloat(), left + w - gap, h.toFloat())
+        }
+        fun update(area: RectF?) {
+            if (viewport == area) return
+            val resize = viewport != null && area != null
+            viewport = area
+            if (resize) sidebar.resizeHandle() else sidebar.refresh()
+            recents.sendViewport()
+        }
+        for (method in
+            global.declaredMethods.filter {
+                it.name in listOf("addView", "updateViewLayout", "removeView") &&
+                    it.parameterTypes.firstOrNull() == View::class.java
+            }) {
+            entry.hook(method).intercept { chain ->
+                val attrs =
+                    if (method.name == "removeView") (chain.getArg(0) as View).layoutParams
+                    else chain.getArg(1)
+                val area = (attrs as? WindowManager.LayoutParams)?.let(::bounds)
+                val result = chain.proceed()
+                if (area != null)
+                    main.post { update(if (method.name == "removeView") null else area) }
+                result
+            }
+        }
+        // Hot reload can attach while the phone is already in one-handed mode.
+        val roots = manager.call("getWindowViews") as List<*>
+        viewport = roots.firstNotNullOfOrNull {
+            bounds((it as View).layoutParams as WindowManager.LayoutParams)
+        }
+    }
 
     val wideScreen
         get() = screen.width() > screen.height()
@@ -407,12 +472,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
         // WindowOrganizer applies the override only to activities already in the task.
         if (changedPage) change(task.token) { fullscreenActivities(true) }
-        if (
-            info.isVisible &&
-                info.topActivity != null &&
-                info.topActivity != info.baseIntent.component
-        )
-            task.revealShare()
+        task.onSharePageChanged()
         if (
             info.isVisible &&
                 info.focused &&
@@ -560,20 +620,21 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         recents.hold(source) {
             // Quickstep already animated this task. Starting it from Recents would
             // put Shell's unscaled CHANGE snapshot above the mini for a second time.
-            val resize = if (source.origin == Origin.HOT) recents.resizeSignal(target) else null
-            change(target.tokenHandle) {
-                bounds(bounds)
-                mode(FREEFORM)
-                fullscreenActivities(true)
-                top(true)
-                noPip(true)
-                if (resize != null) {
-                    focus(false)
-                    order(true)
-                    transaction.call("setBoundsChangeTransaction", target.tokenHandle, resize)
+            val operation =
+                Change(target.tokenHandle).apply {
+                    bounds(bounds)
+                    mode(FREEFORM)
+                    fullscreenActivities(true)
+                    top(true)
+                    noPip(true)
+                    if (source.origin == Origin.HOT) {
+                        dpi(app.resources.displayMetrics.densityDpi * config.density / 100)
+                        focus(false)
+                        order(true)
+                    }
                 }
-            }
-            resize?.close()
+            if (source.origin == Origin.HOT) recents.commitMini(id, operation)
+            else operation.commit()
         }
     }
 

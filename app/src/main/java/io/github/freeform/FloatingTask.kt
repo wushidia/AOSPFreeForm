@@ -86,7 +86,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         get() = captionSpace - topSpace
 
     private var changed = SystemClock.uptimeMillis()
-    val follow = Follow(box, ::render)
+    val follow = Follow(box, render = ::render)
     private val motion = Motion()
     private var shellFinish: (() -> Unit)? = null
     var cover = 0f
@@ -158,10 +158,26 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (mode == Mode.MINI) releaseFocus()
     }
     private var pendingShare = false
-    private val showTranslucentSheet = Runnable { revealShare() }
+    private val shareEntry =
+        info.baseIntent.component.takeIf {
+            info.baseIntent.identifier == SHARE_RELAY_ID
+        }
+    private val showTranslucentSheet = Runnable {
+        if (pendingShare) {
+            if (info.field("isTopActivityTransparent") == true) caption.shareBackground()
+            revealShare()
+        }
+    }
 
-    fun revealShare() {
-        if (!pendingShare) return
+    fun onSharePageChanged() {
+        if (!pendingShare || !info.isVisible || info.topActivity == null) return
+        // An opaque child over the original relay may finish back into it
+        // during process startup. Wait for the relay to yield the task.
+        if (info.baseActivity != shareEntry && info.field("isTopActivityTransparent") == false)
+            revealShare()
+    }
+
+    private fun revealShare() {
         host.main.removeCallbacks(showTranslucentSheet)
         pendingShare = false
         animate(RectF(normal), 380, launch = true)
@@ -198,8 +214,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
 
     fun begin(mini: Boolean, saved: Bundle?, source: Launch?) {
-        if (temporary && info.field("isTopActivityTransparent") == true)
-            info.topActivity?.let { host.relays[id] = it }
+        if (shareEntry != null && info.baseActivity == shareEntry)
+            host.relays[id] = Relay(shareEntry, caption)
+        else if (temporary && info.field("isTopActivityTransparent") == true)
+            info.topActivity?.let { host.relays[id] = Relay(it, caption) }
         if (saved != null) {
             mode = Mode.valueOf(saved.getString("mode")!!)
             from = Mode.valueOf(saved.getString("from")!!)
@@ -235,14 +253,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             syncBounds()
             mode = if (mini) Mode.MINI else Mode.NORMAL
             box.set(if (mini) miniBox(true, a.top.toFloat()) else normal)
-            configure()
+            if (source?.origin != Origin.HOT) configure()
         }
         stableStyle()
         if (saved == null) {
             val target = RectF(box)
             if (source?.origin == Origin.HOT) {
-                // The recents preview already landed at this size. Keep a single
-                // copy above the live task until its resized window draws.
+                // The task starts at its final scale underneath the moving preview.
                 box.set(source.rect)
             } else if (source?.origin == Origin.FULL) {
                 box.set(source.rect)
@@ -435,7 +452,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 if (cropToFrame) zoom else sx,
                 if (cropToFrame) zoom else sy,
                 if (host.relays.containsKey(id)) 0f
-                else dp(60) * (1 + border / 3) * (1 - cover) * alpha * host.recents.reveal(id),
+                else
+                    dp(60) *
+                        (1 + border / 3) *
+                        (1 - cover) *
+                        alpha *
+                        host.recents.reveal(id) *
+                        (1 - caption.backdropAlpha),
                 200 + host.tasks.keys.indexOf(id) * 10,
                 crop,
                 radius,

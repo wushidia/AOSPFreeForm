@@ -6,7 +6,7 @@ import android.view.SurfaceControl.Transaction
 import android.view.WindowInsetsController
 import kotlin.math.roundToInt
 
-// Only the marks are overlays. Their background is the client's own system-bar area.
+// The marks sit above the client's own system-bar area.
 class TaskCaption(private val task: FloatingTask) {
     private var parent = task.leash
 
@@ -23,6 +23,46 @@ class TaskCaption(private val task: FloatingTask) {
     private val dots = Array(3) { mark("Dot$it") }
     private val bar = mark("Bar")
     private val roots = dots.toList() + bar
+    @Volatile private var backdrop: SurfaceControl? = null
+    private val reveal = Motion()
+    var backdropAlpha = 0f
+        private set
+
+    // Finish Shell's reparent immediately. Only the task-local color layer
+    // fades, so the new page always draws with the task's final transform.
+    fun coverShare(t: Transaction) {
+        backdrop?.let { t.setLayer(it, 999_999) }
+    }
+
+    fun revealShare() {
+        if (backdrop == null) return
+        reveal.play(200, ::clearShareBackground) { seconds, end ->
+            val p = ((seconds - .05f) / .15f).coerceIn(0f, 1f)
+            backdropAlpha = if (end) 0f else 1 - p * p * (3 - 2 * p)
+            task.render()
+        }
+    }
+
+    private fun clearShareBackground() {
+        val layer = backdrop ?: return
+        backdrop = null
+        Transaction().use { it.reparent(layer, null).apply() }
+        layer.release()
+    }
+
+    // Keep the app's progress dialog live, with a stable surface underneath it.
+    fun shareBackground() {
+        val layer = mark("ShareBackground")
+        backdropAlpha = 1f
+        backdrop = layer
+        val night = task.host.app.resources.configuration.isNightModeActive
+        val color = if (night) .15f else .96f
+        Transaction().use {
+            it.call("setColor", layer, floatArrayOf(color, color, color))
+            it.setLayer(layer, -1).setVisibility(layer, true).apply()
+        }
+    }
+
     private val fade = Motion()
     private var focused = task.info.focused && task.info.isVisible
     private var level = if (focused) 1f else 0f
@@ -59,7 +99,9 @@ class TaskCaption(private val task: FloatingTask) {
         if (parent !== task.leash) {
             parent = task.leash
             for (layer in roots) t.reparent(layer, parent)
+            backdrop?.let { t.reparent(it, parent) }
         }
+        backdrop?.let { t.setCrop(it, frame.crop).setAlpha(it, backdropAlpha) }
         if (task.decorAlpha <= 0f || task.expanding || task.mode == Mode.PINNED) {
             if (last != null) for (layer in roots) t.setVisibility(layer, false)
             last = null
@@ -111,12 +153,14 @@ class TaskCaption(private val task: FloatingTask) {
     }
 
     fun release() {
+        reveal.stop()
         fade.stop()
         last = null
         Transaction().use {
             for (layer in roots) it.reparent(layer, null)
             it.apply()
         }
+        clearShareBackground()
         for (layer in roots) layer.release()
     }
 }

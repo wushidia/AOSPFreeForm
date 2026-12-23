@@ -7,6 +7,8 @@ import android.graphics.*
 import android.os.*
 import android.util.Log
 import android.view.*
+import android.widget.LinearLayout
+import android.widget.TextView
 import java.lang.ref.WeakReference
 
 class Quickstep(
@@ -18,6 +20,7 @@ class Quickstep(
     private var overview = WeakReference<View>(null)
     val cards = Cards()
     private val gesture = OverviewGesture(this)
+    private val moduleResources by lazy { app.packageManager.getResourcesForApplication(PACKAGE) }
     val enabled
         get() = prefs.getBoolean("enabled", true)
 
@@ -30,6 +33,13 @@ class Quickstep(
 
     override fun receive(intent: Intent) {
         when (intent.getStringExtra("event")) {
+            "covered" -> gesture.covered(intent.getIntExtra("id", -1))
+            "viewport" -> gesture.viewport = intent.getParcelableExtra("bounds", RectF::class.java)
+            "goal" ->
+                gesture.goal(
+                    intent.getIntExtra("id", -1),
+                    intent.getParcelableExtra("rect", RectF::class.java)!!,
+                )
             "tasks" -> {
                 active = intent.getIntArrayExtra("active")!!
                 cards.remove(active)
@@ -59,6 +69,30 @@ class Quickstep(
         val normalState = state.getField("NORMAL").get(null)
         val consumer = loader.loadClass(prefix + "inputconsumers.OtherActivityInputConsumer")
         val handler = loader.loadClass(prefix + "AbsSwipeUpHandler")
+        val simulator = loader.loadClass(prefix + "util.TaskViewSimulator")
+        val home = loader.loadClass(prefix + "SwipeUpAnimationLogic\$SpringAnimationRunner")
+        for (owner in listOf(simulator, home)) {
+            for (method in owner.declaredMethods.filter { it.name == "onBuildTargetParams" }) {
+                entry.hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    gesture.transform(chain.thisObject!!, chain.getArg(0)!!, chain.getArg(1)!!)
+                    result
+                }
+            }
+        }
+        val menu = loader.loadClass(prefix + "views.TaskMenuView")
+        for (m in menu.declaredMethods.filter { it.name == "addMenuOptions" }) {
+            entry.hook(m).intercept { chain ->
+                val result = chain.proceed()
+                if (!enabled) return@intercept result
+                val view = chain.thisObject as ViewGroup
+                // Android 16 passes the selected container, 17 stores it on the menu.
+                val container =
+                    if (m.parameterCount == 0) view.call("getTaskContainer") else chain.getArg(0)
+                if (container != null) addWindowOption(view, container)
+                result
+            }
+        }
         for (m in recents.declaredMethods) when (m.name) {
             "onGestureAnimationStart" ->
                 entry.hook(m).intercept { chain ->
@@ -155,6 +189,39 @@ class Quickstep(
         Log.i(TAG, "Quickstep ready")
     }
 
+    private fun addWindowOption(menu: ViewGroup, container: Any) {
+        val id = container.call("getTask")!!.field("key")!!.field("id") as Int
+        fun resource(name: String, type: String = "id") =
+            menu.resources.getIdentifier(name, type, app.packageName)
+        val options = menu.findViewById<LinearLayout>(resource("menu_option_layout"))
+        val template = options.getChildAt(0)
+        val row =
+            LayoutInflater.from(menu.context)
+                .inflate(resource("task_view_menu_option", "layout"), menu, false) as LinearLayout
+        row.layoutParams =
+            LinearLayout.LayoutParams(template.layoutParams as LinearLayout.LayoutParams)
+        row.background = template.background?.constantState?.newDrawable(menu.resources)
+        row.foreground = template.foreground?.constantState?.newDrawable(menu.resources)
+        val text = row.findViewById<TextView>(resource("text"))
+        text.text = "小窗打开"
+        val icon = row.findViewById<View>(resource("icon"))
+        icon.background = moduleResources.getDrawable(R.drawable.ic_window, null)
+        icon.backgroundTintList = text.textColors
+        row.setOnClickListener {
+            val rect = Rect()
+            icon.getGlobalVisibleRect(rect)
+            val recents = container.call("getTaskView")!!.call("getRecentsView")!!
+            recents.call(
+                "startHome",
+                false,
+                Runnable {
+                    signal("open", id) { putExtra("start", RectF(rect)) }
+                },
+            )
+        }
+        options.addView(row, minOf(2, options.childCount))
+    }
+
     private fun enter(view: View) {
         overview = WeakReference(view)
         cards.refresh(view)
@@ -171,6 +238,8 @@ class Quickstep(
 }
 
 private class OverviewGesture(private val host: Quickstep) {
+    var viewport: RectF? = null
+    private var bounds: RectF? = null
     private var handler: Any? = null
     private var root: ViewGroup? = null
     private val main = Handler(Looper.getMainLooper())
@@ -194,6 +263,80 @@ private class OverviewGesture(private val host: Quickstep) {
     private var anchor = 0f
     private var downX = 0f
     private var downY = 0f
+    private var simulator: Any? = null
+    private val live = RectF()
+    private val box = RectF()
+    private val mini = RectF()
+    private val matrix = Matrix()
+    private val crop = Rect()
+    private var radius = 0f
+    private var progress = 0f
+    private var split = false
+    private var covered = false
+
+    fun covered(id: Int) {
+        if (chosen == 1 && id == taskId) covered = true
+    }
+
+    fun goal(id: Int, rect: RectF) {
+        if (armed && id == taskId) mini.set(rect)
+    }
+
+    // Let Quickstep compute the live card and the background every frame. Change
+    // only this task's surface properties, leaving the simulator's state intact.
+    fun transform(owner: Any, surface: Any, task: Any) {
+        // Keep the outgoing task in place until SystemUI submits the preview.
+        // The desktop can animate home without also flying this app to its icon.
+        if (chosen == 1 && task.field("taskId") == taskId) {
+            surface.call("setAlpha", if (covered) 0f else 1f)
+            if (!covered) applyFrame(surface)
+            return
+        }
+        if (owner !== simulator || task.field("taskId") != taskId) return
+        live.set(owner.call("getCurrentRect") as RectF)
+        if (live.isEmpty) return
+        matrix.set(owner.call("getCurrentMatrix") as Matrix)
+        radius = matrix.mapRadius(owner.call("getCurrentCornerRadius") as Float)
+        val p = progress
+        if (p == 0f || mini.isEmpty) {
+            box.set(live)
+            (owner.call("getCurrentCropRect") as RectF).roundOut(crop)
+            return
+        }
+        val dest =
+            if (split) {
+                val w = root!!.rootView.width.toFloat()
+                val h = root!!.rootView.height.toFloat()
+                RectF(.05f * w, .065f * h, .95f * w, .47f * h)
+            } else mini
+        box.interpolate(live, dest, p)
+        val scale = maxOf(box.width() / live.width(), box.height() / live.height())
+        val source = owner.call("getCurrentCropRect") as RectF
+        val dx = (1 - box.width() / (live.width() * scale)) * source.width() / 2
+        val height = source.height() * box.height() / (live.height() * scale)
+        crop.set(
+            (source.left + dx).toInt(),
+            source.top.toInt(),
+            (source.right - dx).toInt(),
+            (source.top + height).toInt(),
+        )
+        matrix.postScale(scale, scale, live.centerX(), live.top)
+        matrix.postTranslate(box.centerX() - live.centerX(), box.top - live.top)
+        radius = mix(radius, (if (split) 20 else 12) * host.app.resources.displayMetrics.density, p)
+        applyFrame(surface)
+        if (target != 0)
+            host.signal("outline", taskId) {
+                putExtra("rect", RectF(box))
+                putExtra("radius", radius)
+            }
+    }
+
+    private fun applyFrame(surface: Any) {
+        surface.call("setMatrix", matrix)
+        surface.call("setWindowCrop", crop)
+        surface.call("setCornerRadius", radius / matrix.mapRadius(1f))
+    }
+
     private val show = Runnable {
         val recents = handler?.field("mRecentsView") as? ViewGroup ?: return@Runnable
         if (!recents.isAttachedToWindow) return@Runnable
@@ -203,24 +346,21 @@ private class OverviewGesture(private val host: Quickstep) {
         if (start.isEmpty) return@Runnable
         root = recents
         armed = true
-        val current = recents.call("getRunningTaskView") as? View
-        val next = recents.getChildAt(recents.indexOfChild(current) + 1)
-        val neighbor =
-            if (next != null && current != null && current.javaClass.isInstance(next))
-                next.call("getFirstTaskContainer")?.call("getThumbnail") as? Bitmap
-            else null
-        host.signal("hold", taskId) {
-            putExtra("neighbor", neighbor)
-            putExtra("start", start)
-        }
+        this.simulator = simulator
+        box.set(start)
+        matrix.set(simulator.call("getCurrentMatrix") as Matrix)
+        (simulator.call("getCurrentCropRect") as RectF).roundOut(crop)
+        radius = matrix.mapRadius(simulator.call("getCurrentCornerRadius") as Float)
+        host.signal("hold", taskId)
     }
 
     fun motion(consumer: Any, e: MotionEvent) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 cancel()
-                downX = e.x
-                downY = e.y
+                bounds = viewport
+                downX = e.x - (bounds?.left ?: 0f)
+                downY = e.y - (bounds?.top ?: 0f)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (e.pointerCount != 1) {
@@ -229,11 +369,15 @@ private class OverviewGesture(private val host: Quickstep) {
                 }
                 val interaction = consumer.field("mInteractionHandler") ?: return
                 val view = interaction.field("mRecentsView") as? View ?: return
-                val w = view.rootView.width
-                val h = view.rootView.height
-                if (w == 0 || h == 0) return
+                // Quickstep's gesture monitor receives display coordinates, while
+                // SystemUI's preview and both targets live inside the scaled area.
+                val w = bounds?.width() ?: view.rootView.width.toFloat()
+                val h = bounds?.height() ?: view.rootView.height.toFloat()
+                if (w == 0f || h == 0f) return
+                val x = e.x - (bounds?.left ?: 0f)
+                val y = e.y - (bounds?.top ?: 0f)
                 if (!armed) {
-                    if (downY - e.y < h * .20f) return
+                    if (downY - y < h * .20f) return
                     handler = interaction
                     val state = consumer.field("mGestureState")!!
                     taskId =
@@ -241,35 +385,34 @@ private class OverviewGesture(private val host: Quickstep) {
                             ?: state.call("getRunningTask")?.call("getTaskId") as? Int
                             ?: -1
                     if (taskId < 0) return
-                    val corner = e.x > w * .68f && e.x - downX > w * .08f && e.y < h * .43f
+                    val corner = x > w * .64f && x - downX > w * .08f && y < h * .54f
                     val paused = interaction.field("mHasMotionEverBeenPaused") == true
                     if (corner || paused) {
                         main.removeCallbacks(show)
                         show.run()
                     } else if (
-                        e.y > h * .28f &&
-                            (!main.hasCallbacks(show) || kotlin.math.abs(e.y - anchor) > h * .05f)
+                        y > h * .28f &&
+                            (!main.hasCallbacks(show) || kotlin.math.abs(y - anchor) > h * .05f)
                     ) {
                         main.removeCallbacks(show)
-                        anchor = e.y
+                        anchor = y
                         main.postDelayed(show, 165)
                     }
                     if (!armed) return
                 }
                 val next =
                     when {
-                        e.y > h * .25f -> 0
-                        e.x > w * .70f -> 1
-                        e.x < w * .30f -> -1
+                        y > h * .25f -> 0
+                        x > w * .70f -> 1
+                        x < w * .30f -> -1
                         else -> 0
                     }
-                if (target == 0 && next == 0) {
-                    host.signal("move", taskId) {
-                        putExtra("x", e.x / w)
-                        putExtra("y", e.y / h)
-                    }
-                    return
-                }
+                val nx = x / w
+                val ny = y / h
+                split = nx < .5f
+                val distance = if (split) 1 - nx else nx
+                val u = minOf((distance - .64f) / .20f, (.54f - ny) / .38f).coerceIn(0f, 1f)
+                progress = u * u * (3 - 2 * u)
                 if (target == next) return
                 target = next
                 if (next != 0) {
@@ -286,7 +429,14 @@ private class OverviewGesture(private val host: Quickstep) {
                 )
             }
             MotionEvent.ACTION_UP -> {
-                if (armed) host.signal(if (target == 1) "land" else "cancel", taskId)
+                if (armed) {
+                    if (target == 1)
+                        host.signal("land", taskId) {
+                            putExtra("rect", RectF(box))
+                            putExtra("radius", radius)
+                        }
+                    else host.signal("cancel", taskId)
+                }
                 hide()
                 chosen = target
                 if (chosen != 0) main.postDelayed(expire, 1500)
@@ -322,6 +472,9 @@ private class OverviewGesture(private val host: Quickstep) {
 
     private fun hide() {
         main.removeCallbacks(show)
+        simulator = null
+        mini.setEmpty()
+        progress = 0f
         root = null
         armed = false
     }
@@ -332,6 +485,7 @@ private class OverviewGesture(private val host: Quickstep) {
         main.removeCallbacks(expire)
         target = 0
         chosen = 0
+        covered = false
         entered = false
         background = null
         handler = null

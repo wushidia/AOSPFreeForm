@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.view.DisplayCutout
 import android.view.WindowInsets.Type
+import android.view.WindowManager.LayoutParams
 import io.github.libxposed.api.XposedModule
 
 internal val localBarTypes = Type.statusBars() or Type.navigationBars() or Type.captionBar()
@@ -52,9 +53,11 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
             bar.call("setVisible", true)
             bar.call("updateSideHint", bounds)
         }
-        // Caption-aware and fullscreen clients query different masks. Insets
-        // on a shared edge combine by max, so this reserves the top only once.
-        add(caption, bounds.top, bounds.top + above)
+        // Caption insets apply even outside the caption frame. A fitted dialog
+        // already occupies the area between the status and navigation bars.
+        val attrs = target?.field("mAttrs") as LayoutParams?
+        if (attrs == null || (attrs.fitInsetsTypes == 0 && attrs.call("isFullscreen") == true))
+            add(caption, bounds.top, bounds.top + above)
         add(status, bounds.top, bounds.top + above)
         add(nav, bounds.bottom - (space - above), bounds.bottom)
         return out

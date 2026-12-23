@@ -267,20 +267,22 @@ class Entry : XposedModule() {
                 if (windows.relays.isNotEmpty() && changes.size == 2) {
                     val outgoing = changes.firstOrNull { it!!.call("getMode") in listOf(2, 4) }
                     val incoming = changes.firstOrNull { it!!.call("getMode") in listOf(1, 3) }
-                    if (
-                        outgoing != null &&
-                            incoming != null &&
-                            windows.isRelaySwap(outgoing, incoming)
-                    ) {
+                    val relay =
+                        if (outgoing != null && incoming != null)
+                            windows.takeRelay(outgoing, incoming)
+                        else null
+                    if (relay != null) {
                         val t = chain.getArg(2) as SurfaceControl.Transaction
-                        val page = incoming.call("getLeash") as SurfaceControl
-                        t.setVisibility(outgoing.call("getLeash") as SurfaceControl, false)
+                        val page = incoming!!.call("getLeash") as SurfaceControl
+                        t.setVisibility(outgoing!!.call("getLeash") as SurfaceControl, false)
                             .setVisibility(page, true)
                             .setAlpha(page, 1f)
+                        relay.coverShare(t)
                         t.apply()
                         val finish = chain.getArg(4)!!
                         Handler(Looper.myLooper()!!).post {
                             finish.call("onTransitionFinished", null)
+                            windows.main.post { relay.revealShare() }
                         }
                         return@intercept true
                     }
@@ -340,10 +342,15 @@ class Entry : XposedModule() {
                             item.call("getStartAbsBounds") == item.call("getEndAbsBounds")
                     )
                         continue
+                    // The chooser can also be a translucent activity inside
+                    // the caller's task. Hide only its own leash in that case.
                     if (
                         (share || info.baseIntent.temporaryWindow) &&
                             mode in listOf(2, 4) &&
-                            other?.mode == 1
+                            (other?.mode == 1 ||
+                                share &&
+                                    other == null &&
+                                    flags and translucentActivity == translucentActivity)
                     ) {
                         closing += item.call("getLeash") as SurfaceControl
                         continue
@@ -385,12 +392,12 @@ class Entry : XposedModule() {
                     val result = chain.proceed()
                     val info = chain.getArg(1)!!
                     // TRANSIT_START_RECENTS_TRANSITION and TRANSIT_END_RECENTS_TRANSITION.
-                    if (
-                        windows.transforms.isNotEmpty() && info.call("getType") as Int in 1021..1022
-                    ) {
+                    // A fullscreen task can enter mini mode after this transition starts.
+                    val type = info.call("getType") as Int
+                    if (type in 1021..1022) {
                         recentsFinish[chain.getArg(0) as IBinder] =
                             chain.getArg(3) as SurfaceControl.Transaction
-                        if (info.call("getType") as Int == 1021)
+                        if (type == 1021 && windows.transforms.isNotEmpty())
                             windows.main.post { windows.recents.warm() }
                     }
                     val changes = info.call("getChanges") as List<*>
@@ -435,6 +442,7 @@ class Entry : XposedModule() {
                 null
             } else chain.proceed()
         }
+        windows.observeViewport(this)
         windows.notifications.install(this, loader)
         windows.start(saved)
         if (split != null) windows.main.post { windows.split.resume(split) }
@@ -547,7 +555,10 @@ class Entry : XposedModule() {
                 val intent = chain.getArg(0) as? Intent ?: return@intercept chain.proceed()
                 val target = separate.get() ?: return@intercept chain.proceed()
                 if (target.field("intent") !== intent) return@intercept chain.proceed()
-                val identity = Intent(intent).setIdentifier(PANEL_ID)
+                // A child can already cover the transparent entry when Shell
+                // first sees the task. Record the entry's own window type here.
+                val relay = intent.shareRequest && target.call("fillsParent") == false
+                val identity = Intent(intent).setIdentifier(if (relay) SHARE_RELAY_ID else PANEL_ID)
                 val info =
                     ActivityInfo(chain.getArg(1) as ActivityInfo).apply {
                         flags =
@@ -562,16 +573,20 @@ class Entry : XposedModule() {
             val intent = target.field("intent") as Intent
             val origin = chain.getArg(1)
             if (origin != null && origin.field("packageName") == target.field("packageName")) {
-                // A transparent relay can request another task for its next
-                // page. It already has an isolated task with no app affinity.
-                if (
-                    origin.call("fillsParent") == false &&
-                        (origin.call("getTask")?.call("getBaseIntent") as? Intent)
-                            ?.temporaryWindow == true &&
-                        intent.flags and Intent.FLAG_ACTIVITY_MULTIPLE_TASK == 0
-                ) {
-                    intent.removeFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                if (origin.call("fillsParent") == false) {
+                    val base = origin.call("getTask")?.call("getBaseIntent") as? Intent
+                    // Share relays can forward the launch flags we added to isolate
+                    // the panel. Only the first launch should create a task.
+                    if (
+                        base?.temporaryWindow == true &&
+                            (base.shareRequest ||
+                                intent.flags and Intent.FLAG_ACTIVITY_MULTIPLE_TASK == 0)
+                    ) {
+                        intent.removeFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+                        )
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                    }
                 }
                 return@intercept chain.proceed()
             }

@@ -111,11 +111,11 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         object : View(app) {
             val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
             val box = RectF()
-            var backgroundAmount = 0f
             var border = 0f
             var image: Bitmap? = null
+            var resizedImage: Bitmap? = null
+            var blend = 0f
             var radius = 0f
-            var neighbor: Bitmap? = null
             var targets = 0f
 
             private fun target(c: Canvas, x: Float, mini: Boolean) {
@@ -148,56 +148,49 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                             }
                         )
                 }
-                if (backgroundAmount > 0f) {
-                    paint.alpha = (255 * backgroundAmount).toInt()
-                    wallpaper?.let { canvas.drawBitmap(it, null, host.screen, paint) }
-                    canvas.drawColor(Color.argb((backgroundAmount * 87).toInt(), 20, 21, 24))
-                }
                 if (targets > 0f) {
                     val x = minOf(width, height) * 176f / 1200
                     target(canvas, x, false)
                     target(canvas, width - x, true)
-                    neighbor?.let {
-                        paint.alpha = (targets * 255).toInt()
-                        val rect =
-                            RectF(-width * .22f, height * .172f, width * .237f, height * .599f)
-                        rect.offset(-width * .25f * (1 - targets), 0f)
-                        canvas.preview(it, rect, host.dp(18).toFloat(), paint)
-                    }
                 }
-                if (border > 0f) {
+                if (border > 0f && !box.isEmpty) {
                     paint.color = Color.argb((border * 78).toInt(), 255, 255, 255)
-                    val r = host.dp(11) * border
+                    val r = host.dp(11) * border / 2
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 2 * r
                     canvas.drawRoundRect(
                         RectF(box).apply { inset(-r, -r) },
                         radius + r,
                         radius + r,
                         paint,
                     )
+                    paint.style = Paint.Style.FILL
                 }
+                if (hotId >= 0 && !landing) return
                 paint.alpha = 255
                 canvas.preview(image, box, radius, paint)
+                resizedImage?.let {
+                    paint.alpha = (blend * 255).toInt()
+                    canvas.preview(it, box, radius, paint)
+                }
             }
         }
     private val motion = Motion()
+    private val contentMotion = Motion()
     private var showing = false
     private var attached = false
     private var hotId = -1
-    private var landingTask: android.app.ActivityManager.RunningTaskInfo? = null
+    private var landing = false
     private var prepared = emptyList<FloatingTask>()
     private var focusedBefore: FloatingTask? = null
-    private val follow = Follow(curtain.box) { curtain.invalidate() }
-    private var resized = false
+    private val follow = Follow(curtain.box, .29f) { curtain.invalidate() }
     private var controlsReady = false
+    private var drawn = false
     private var waiting = false
     private var fading = false
-    private val resizeTimeout = Runnable {
-        resized()
-        if (!fading) clear()
-    }
+    private val resizeTimeout = Runnable { clear() }
     private var landed = false
     private var home = false
-    private var tracking = false
 
     fun prepare() {
         if (!connected) {
@@ -241,6 +234,10 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         if (connected) signal("tasks") { putExtra("active", host.tasks.keys.toIntArray()) }
     }
 
+    fun sendViewport() {
+        if (connected) signal("viewport") { putExtra("bounds", host.viewport) }
+    }
+
     fun detach() {
         app.unregisterReceiver(this)
         clear()
@@ -280,6 +277,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         if (event == "ready") {
             connected = true
             sync()
+            sendViewport()
             host.main.post { signal("wall") { putExtra("wall", wallpaper) } }
             return
         }
@@ -297,35 +295,28 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
             }
             "release" -> release(intent.getBooleanExtra("restore", false))
             "restore" -> host.tasks[id]?.takeIf { it.mode == Mode.MINI }?.restore()
-            "hold" ->
-                begin(
+            "open" -> {
+                val start = intent.getParcelableExtra("start", RectF::class.java)!!
+                host.source(id, start, icon = true)
+                val task = host.recentTasks().firstOrNull { it.taskId == id }
+                val bounds = task?.let(host::frameFor) ?: host.launchBounds()
+                atm.call(
+                    "startActivityFromRecents",
                     id,
-                    intent.getParcelableExtra("neighbor", Bitmap::class.java),
-                    intent.getParcelableExtra("start", RectF::class.java)!!,
+                    options(host.contentBounds(bounds)).toBundle(),
                 )
-            "move" ->
-                if (hotId == id) {
-                    if (!tracking) {
-                        motion.stop()
-                        tracking = true
-                        curtain.targets = 1f
-                        curtain.border = 0f
-                    }
-                    val x = intent.getFloatExtra("x", .5f)
-                    val y = intent.getFloatExtra("y", .55f)
-                    follow.move(
-                        center().apply {
-                            offset(
-                                (x - .5f) * host.screen.width() * .76f,
-                                (y - .55f) * host.screen.height() * .35f,
-                            )
-                        }
-                    )
-                }
+            }
+            "hold" -> begin(id)
             "hover",
             "split",
             "back" -> if (hotId == id) hover(event)
-            "land" -> if (hotId == id) land()
+            "outline",
+            "land" ->
+                if (hotId == id && !landing) {
+                    curtain.box.set(intent.getParcelableExtra("rect", RectF::class.java)!!)
+                    curtain.radius = intent.getFloatExtra("radius", 0f)
+                    if (event == "land") land() else curtain.invalidate()
+                }
             "cancel" -> if (hotId == id) clear()
             "mini" ->
                 if (hotId == id) {
@@ -358,67 +349,54 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         curtain.invalidate()
     }
 
-    private fun center(): RectF {
-        val w = host.screen.width().toFloat()
-        val h = host.screen.height().toFloat()
-        return RectF(.265f * w, .157f * h, .727f * w, .618f * h)
-    }
-
-    private fun begin(id: Int, neighbor: Bitmap?, start: RectF) {
+    private fun begin(id: Int) {
         clear(keepAttached = true)
         hotId = id
-        curtain.neighbor = neighbor
-        curtain.image = taskSnapshot(id)
-        // Match the live tile before moving it. Crossfading two different rectangles
-        // shows a second row of controls while the launcher is still drawing underneath.
-        val dest = center()
-        curtain.box.set(start)
-        curtain.radius = host.dp(20).toFloat()
-        curtain.backgroundAmount = 1f
+        curtain.box.setEmpty()
+        val task = host.recentTasks().firstOrNull { it.taskId == id }
+        val logical = task?.let(host::frameFor) ?: host.launchBounds()
+        val dest = host.miniDestination(logical, true, host.screen.height() * .087f)
+        signal("goal", id) { putExtra("rect", dest) }
         show()
         motion.play(210) { s, end ->
-            curtain.box.interpolate(start, dest, if (end) 1f else spring(s, .95f, .19f))
             curtain.targets = if (end) 1f else sine(s / .21f)
             curtain.invalidate()
         }
+        // Keep the snapshot for the release, never paint it over a live tile.
+        curtain.image = taskSnapshot(id)
     }
 
     private fun hover(event: String) {
-        tracking = false
-        follow.stop()
-        val w = host.screen.width().toFloat()
-        val h = host.screen.height().toFloat()
-        val start = RectF(curtain.box)
-        val end =
-            when (event) {
-                "hover" -> RectF(.767f * w, .087f * h, .97f * w, .252f * h)
-                "split" -> RectF(.05f * w, .065f * h, .95f * w, .47f * h)
-                else -> center()
-            }
         val t = curtain.targets
         val b = curtain.border
-        val r = curtain.radius
-        curtain.backgroundAmount = 1f
-        motion.play(290) { s, last ->
-            val p = if (last) 1f else spring(s, .95f, .23f)
-            curtain.box.interpolate(start, end, p)
-            curtain.border = mix(b, if (event == "back") 0f else 1f, sine(s / .13f))
-            curtain.targets = mix(t, if (event == "back") 1f else 0f, sine(s / .13f))
-            curtain.radius = mix(r, host.dp(if (event == "hover") 10 else 20).toFloat(), p)
+        motion.play(130) { s, end ->
+            val p = if (end) 1f else sine(s / .13f)
+            curtain.border = mix(b, if (event == "back") 0f else 1f, p)
+            curtain.targets = mix(t, if (event == "back") 1f else 0f, p)
             curtain.invalidate()
         }
     }
 
     private fun land() {
-        follow.stop()
-        val from = RectF(curtain.box)
         val task =
             host.recentTasks().firstOrNull { it.taskId == hotId && it.standard && it.mode == 1 }
                 ?: return clear()
-        landingTask = task
+        landing = true
+        host.main.postDelayed(resizeTimeout, 1200)
         val dest = host.miniDestination(host.frameFor(task), true, host.safe.top.toFloat())
         val radius = curtain.radius
-        curtain.targets = 0f
+        val border = curtain.border
+        val targets = curtain.targets
+        follow.move(dest)
+        // Resize behind the opaque preview while it is still moving. The last
+        // part of the spring must already show the destination layout.
+        Log.i(TAG, "mini from recents $hotId from ${curtain.box} to $dest")
+        curtain.viewTreeObserver.registerFrameCommitCallback {
+            if (landing && hotId == task.taskId) {
+                signal("covered", hotId)
+                host.convert(task, Launch(dest, null, false, Origin.HOT))
+            }
+        }
         motion.play(
             505,
             {
@@ -427,31 +405,32 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
             },
         ) { s, end ->
             val p = if (end) 1f else spring(s, .95f, .4f)
-            curtain.box.interpolate(from, dest, p)
+            if (end) {
+                follow.stop()
+                curtain.box.set(dest)
+            }
+            curtain.targets = targets * (1 - sine(s / .13f))
             curtain.radius = mix(radius, host.dp(12).toFloat(), p)
-            curtain.backgroundAmount = 1 - sine((s - .16f) / .345f)
-            curtain.border = 1f - .35f * p
+            curtain.border = mix(border, .65f, p)
             curtain.invalidate()
         }
     }
 
     private fun handoff() {
-        if (!home || !landed) return
-        val task = landingTask ?: return
-        Log.i(TAG, "mini from recents $hotId at ${curtain.box}")
-        host.convert(task, Launch(RectF(curtain.box), null, false, Origin.HOT, curtain.image))
+        if (!home || !landed || fading || curtain.blend < 1f) return
+        val task = host.tasks[hotId] ?: return clear()
+        fade(task)
     }
 
     fun hold(source: Launch, start: () -> Unit) {
-        motion.stop()
         if (source.origin == Origin.HOT || source.frame == null) {
             start()
             return
         }
+        motion.stop()
         curtain.box.set(source.rect)
         curtain.image = source.frame
         curtain.radius = 0f
-        curtain.backgroundAmount = 0f
         show()
         curtain.viewTreeObserver.registerFrameCommitCallback {
             if (showing && curtain.image === source.frame) start()
@@ -459,29 +438,28 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         curtain.invalidate()
     }
 
-    fun reveal(id: Int) = if (id == hotId && landed) 1f - curtain.alpha else 1f
+    fun reveal(id: Int) = if (id == hotId && landing) 1f - curtain.alpha else 1f
 
-    fun resizeSignal(
-        task: android.app.ActivityManager.RunningTaskInfo
-    ): SurfaceControl.Transaction {
-        // WM merges this with the main window's next draw. A stopped or removed
-        // client can skip that draw, so do not leave the preview over the launcher.
-        host.main.postDelayed(resizeTimeout, 750)
-        return SurfaceControl.Transaction().addTransactionCommittedListener(host.app.mainExecutor) {
-            if (landingTask === task) resized()
+    fun commitMini(id: Int, operation: Change) {
+        operation.commitWithFrame { transaction ->
+            transaction.use { t ->
+                host.transforms[id]?.applyTo(t)
+                t.addTransactionCommittedListener(host.app.mainExecutor) {
+                    if (id == hotId) {
+                        drawn = true
+                        host.tasks[id]?.let(::visible)
+                    }
+                }
+                t.apply()
+            }
         }
-    }
-
-    private fun resized() {
-        resized = true
-        host.tasks[hotId]?.let(::visible)
     }
 
     private val frameReady =
         object : Runnable {
             override fun run() {
                 val task = host.tasks[hotId]
-                if (task == null || !resized || !controlsReady || fading || !task.visible) {
+                if (task == null || !controlsReady || fading || !task.visible) {
                     waiting = false
                     return
                 }
@@ -491,17 +469,28 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                         frame.width == task.logical.width() &&
                         frame.height == task.logical.height()
                 ) {
-                    waiting = false
-                    fade(task)
+                    Log.i(TAG, "mini content ready ${task.id} ${frame.width}x${frame.height}")
+                    curtain.resizedImage = frame
+                    contentMotion.play(
+                        100,
+                        {
+                            curtain.image = frame
+                            curtain.resizedImage = null
+                            handoff()
+                        },
+                    ) { seconds, end ->
+                        curtain.blend = if (end) 1f else sine(seconds / .1f)
+                        curtain.invalidate()
+                    }
                 } else host.main.postDelayed(this, 32)
             }
         }
 
     fun visible(task: FloatingTask) {
-        if (task.id != hotId || !resized || !controlsReady || waiting || fading || !task.visible)
+        if (task.id != hotId || !drawn || !controlsReady || waiting || fading || !task.visible)
             return
         waiting = true
-        frameReady.run()
+        curtain.postOnAnimation(frameReady)
     }
 
     private fun fade(task: FloatingTask) {
@@ -516,7 +505,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
 
     fun appeared(task: FloatingTask) {
         sync()
-        if (task.id == hotId && landed) {
+        if (task.id == hotId && landing) {
             host.decor.viewTreeObserver.registerFrameCommitCallback {
                 if (host.tasks[hotId] === task) {
                     controlsReady = true
@@ -539,24 +528,24 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         host.main.removeCallbacks(resizeTimeout)
         host.main.removeCallbacks(frameReady)
         hotId = -1
-        resized = false
         controlsReady = false
+        drawn = false
         waiting = false
         fading = false
-        tracking = false
-        landingTask = null
+        contentMotion.stop()
+        curtain.resizedImage = null
+        curtain.blend = 0f
+        landing = false
         landed = false
         home = false
         follow.stop()
         curtain.targets = 0f
-        curtain.neighbor = null
         motion.stop()
         if (!keepAttached) detachCurtain()
         showing = false
         curtain.alpha = if (keepAttached) 0f else 1f
         task?.render()
         curtain.border = 0f
-        curtain.backgroundAmount = 0f
         curtain.image = null
     }
 }
