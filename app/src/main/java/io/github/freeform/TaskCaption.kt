@@ -100,6 +100,10 @@ class TaskCaption(private val task: FloatingTask) {
         }
     }
 
+    fun hide(t: Transaction) {
+        for (layer in roots) if (layer.isValid) t.setVisibility(layer, false)
+    }
+
     fun apply(t: Transaction, frame: Transform) {
         if (parent !== task.leash) {
             parent = task.leash
@@ -108,12 +112,12 @@ class TaskCaption(private val task: FloatingTask) {
         }
         backdrop?.let { t.setCrop(it, frame.crop).setAlpha(it, backdropAlpha) }
         if (task.host.config.flyme) {
-            if (last != null) for (layer in roots) t.setVisibility(layer, false)
+            if (last != null) hide(t)
             last = null
             return
         }
         if (task.decorAlpha <= 0f || task.expanding || task.mode == Mode.PINNED) {
-            if (last != null) for (layer in roots) t.setVisibility(layer, false)
+            if (last != null) hide(t)
             last = null
             return
         }

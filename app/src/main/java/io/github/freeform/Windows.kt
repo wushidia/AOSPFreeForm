@@ -562,7 +562,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     val flymeCutoutInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
-    val flymeFullscreenInsets
+    val fullscreenInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
         )

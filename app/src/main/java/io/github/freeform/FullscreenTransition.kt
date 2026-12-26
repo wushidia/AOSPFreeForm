@@ -17,11 +17,12 @@ import kotlin.math.roundToInt
 private const val CHANGE = 6
 
 // Shell owns the live fullscreen task. Only its temporary parent follows the gesture.
-internal class FlymeFullscreen(
+internal class FullscreenTransition(
     private val source: Transform,
     private val offset: Point,
     val target: Rect,
     insets: Insets,
+    val move: FlymeMove?,
 ) {
     // A portrait client can be taller than its landscape destination. Keep the
     // visible gesture frame intact while fitting its crop inside the new buffer.
@@ -32,24 +33,45 @@ internal class FlymeFullscreen(
     )
     private val width = source.crop.width() / fit
     private val height = source.crop.height() / fit
-    // WindowBars removes the status bar and cutout in Flyme mode. Start at
-    // the same content origin and reveal those insets with the crop.
+    // Start at the same content origin and reveal the display insets with the crop.
     private val left = minOf(insets.left.toFloat(), target.width() - width)
     private val top = minOf(insets.top.toFloat(), target.height() - height)
     private val cx = source.x + source.crop.exactCenterX() * source.sx
     private val cy = source.y + source.crop.exactCenterY() * source.sy
     private val localRadius = source.radius * 2 / ((source.sx + source.sy) * fit)
+    private val from = RectF(source.crop).apply {
+        set(left * source.sx, top * source.sy, right * source.sx, bottom * source.sy)
+        offset(source.x, source.y)
+    }
+    private val to = RectF(target)
 
     fun frame(box: RectF, size: Float, position: Float): Transform {
-        val sx = mix(source.sx * fit, 1f, size)
-        val sy = mix(source.sy * fit, 1f, size)
-        val w = mix(width, target.width().toFloat(), size)
-        val h = mix(height, target.height().toFloat(), size)
-        val x = mix(cx, target.exactCenterX(), position)
-        val y = mix(cy, target.exactCenterY(), position)
+        val sx: Float
+        val sy: Float
+        val w: Float
+        val h: Float
+        val radius: Float
+        if (move == null) {
+            // Hyper springs the top edge and size independently. Fill the animated
+            // bounds with the final app buffer without stretching its contents.
+            box.interpolate(from, to, position, size)
+            sx = maxOf(box.width() / to.width(), box.height() / to.height())
+            sy = sx
+            w = box.width() / sx
+            h = box.height() / sy
+            radius = source.radius * (1 - size)
+        } else {
+            sx = mix(source.sx * fit, 1f, size)
+            sy = mix(source.sy * fit, 1f, size)
+            w = mix(width, to.width(), size)
+            h = mix(height, to.height(), size)
+            val x = mix(cx, to.centerX(), position)
+            val y = mix(cy, to.centerY(), position)
+            box.set(x - w * sx / 2, y - h * sy / 2, x + w * sx / 2, y + h * sy / 2)
+            radius = localRadius * (1 - position) * (sx + sy) / 2
+        }
         val cropX = left * (1 - size)
         val cropY = top * (1 - size)
-        box.set(x - w * sx / 2, y - h * sy / 2, x + w * sx / 2, y + h * sy / 2)
         return source.copy(
             x = box.left - offset.x - cropX * sx,
             y = box.top - offset.y - cropY * sy,
@@ -59,7 +81,7 @@ internal class FlymeFullscreen(
                 cropX.roundToInt(), cropY.roundToInt(),
                 (cropX + w).roundToInt(), (cropY + h).roundToInt(),
             ),
-            radius = localRadius * (1 - position) * (sx + sy) / 2,
+            radius = radius,
             shadow = source.shadow * (1 - size),
             alpha = mix(source.alpha, 1f, size),
         )
@@ -68,8 +90,16 @@ internal class FlymeFullscreen(
 
 // Supply a handler for this single CHANGE so unrelated Shell transitions keep their own handlers.
 internal fun FloatingTask.requestFullscreen(reset: Change, source: Transform) {
+    val move = when {
+        !host.config.flyme -> null
+        mode == Mode.MINI -> FlymeMove.MINI_FULLSCREEN
+        else -> FlymeMove.FULLSCREEN
+    }
     val status = (info.field("requestedVisibleTypes") as Int) and WindowInsets.Type.statusBars() != 0
-    val insets = if (landscape || !status) Insets.NONE else host.flymeFullscreenInsets
+    val insets = if (landscape || !status) Insets.NONE else host.fullscreenInsets
+    // Hyper already lays out below the local caption supplied by WindowBars.
+    val above = if (move == null) source.crop.captionHeight(host.density) * 26 / 42 else 0
+    val reveal = Insets.of(insets.left, (insets.top - above).coerceAtLeast(0), 0, 0)
 
     fun fallback(commit: Boolean) {
         host.main.post {
@@ -105,7 +135,7 @@ internal fun FloatingTask.requestFullscreen(reset: Change, source: Transform) {
                     val handled = runCatching {
                         val start = args!![2] as Transaction
                         val end = args[3] as Transaction
-                        startFullscreen(source, insets, args[1], start, end) { finish(args[4], it) }
+                        startFullscreen(source, reveal, move, args[1], start, end) { finish(args[4], it) }
                     }.getOrElse {
                         Log.w(TAG, "Fullscreen animation failed for $id", it)
                         false
@@ -138,6 +168,7 @@ internal fun FloatingTask.requestFullscreen(reset: Change, source: Transform) {
 private fun FloatingTask.startFullscreen(
     source: Transform,
     insets: Insets,
+    move: FlymeMove?,
     info: Any,
     start: Transaction,
     finish: Transaction,
@@ -170,7 +201,9 @@ private fun FloatingTask.startFullscreen(
     val builder = SurfaceControl.Builder().setName("Freeform-$id-Fullscreen").setParent(container)
     builder.call("setEffectLayer")
     val layer = builder.build()
-    val animation = FlymeFullscreen(source.copy(sc = layer, layer = Int.MAX_VALUE), offset, target, insets)
+    val animation = FullscreenTransition(
+        source.copy(sc = layer, layer = Int.MAX_VALUE), offset, target, insets, move,
+    )
     val crop = Rect(0, 0, target.width(), target.height())
     fun reset(t: Transaction, x: Int, y: Int) {
         t.setScale(task, 1f, 1f).setPosition(task, x.toFloat(), y.toFloat())
@@ -181,7 +214,8 @@ private fun FloatingTask.startFullscreen(
     try {
         Transaction().use { first ->
             first.reparent(task, layer)
-            first.setFrameRate(layer, FLYME_ANIMATION_RATE, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+            if (move == null) caption.hide(first)
+            else first.setFrameRate(layer, FLYME_ANIMATION_RATE, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                 Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
             reset(first, 0, 0)
             (change.call("getSnapshot") as? SurfaceControl)?.let { first.setVisibility(it, false) }

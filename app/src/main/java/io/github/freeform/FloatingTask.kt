@@ -1017,24 +1017,30 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         animate(end, 300, .95f, .34f, fade = true, transitionFinish = done)
     }
 
-    internal fun expandFromShell(animation: FlymeFullscreen, done: () -> Unit) {
+    internal fun expandFromShell(animation: FullscreenTransition, done: () -> Unit) {
         if (host.tasks[id] !== this) return done()
         shellFinish = done
-        val move = if (mode == Mode.MINI) FlymeMove.MINI_FULLSCREEN else FlymeMove.FULLSCREEN
+        val move = animation.move
         val initialDecor = decorAlpha
         val initialDim = flymeDim
+        val initialBorder = border
         settleTarget.set(animation.target)
-        motion.play(move.millis, ::dispose) { s, end ->
-            val size = if (end) 1f else move.scale(s)
+        motion.play(move?.millis ?: 620, ::dispose) { s, end ->
+            val size = if (end) 1f else move?.scale(s) ?: spring(s, .95f, .38f).coerceAtMost(1f)
             // Flyme finishes translation and radius together, at 250 ms for MINI.
-            val position = if (end) 1f else move.radiusProgress(s, size)
+            val position = if (end) 1f else move?.radiusProgress(s, size) ?: spring(s, .85f, .55f)
             val frame = animation.frame(box, size, position)
             radius = frame.radius
-            flymeDim = initialDim * (1f - s / .2f).coerceAtLeast(0f)
-            fadeFlymeBar(initialDecor, s, end)
+            if (move == null) {
+                border = initialBorder * (1f - size)
+                decorAlpha = initialDecor * (1f - s / .15f).coerceAtLeast(0f)
+            } else {
+                flymeDim = initialDim * (1f - s / .2f).coerceAtLeast(0f)
+                fadeFlymeBar(initialDecor, s, end)
+            }
             val transaction = SurfaceControl.Transaction()
             frame.applyTo(transaction)
-            submit(transaction, true)
+            submit(transaction, move != null)
         }
     }
 
@@ -1086,13 +1092,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     fade = true,
                     done = finish,
                 )
-            host.config.flyme && split == null -> {
+            split == null -> {
                 val source = host.transforms.remove(id) ?: return finish()
                 cancel()
                 host.main.removeCallbacks(settle)
                 shellFullscreen = true
                 expanding = true
-                if (decorAlpha > 0f) flymeExitBar = RectF(box)
+                if (host.config.flyme && decorAlpha > 0f) flymeExitBar = RectF(box)
                 host.decor.changed()
                 requestFullscreen(reset(), source)
             }
@@ -1106,7 +1112,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 }
                 animate(
                     target,
-                    if (split == null) 620 else 420,
+                    420,
                     .85f,
                     .55f,
                     .95f,
