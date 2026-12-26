@@ -74,7 +74,14 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
     val wheel = FlymeWheel(this)
     internal var flymePinPosition: FlymePinPosition? = null
-    val split = Split(this, loader)
+    // Share SystemUI's Shell component, including after an LSPosed reload.
+    internal val wmComponent by lazy {
+        val factory = loader.loadClass("com.android.systemui.SystemUIAppComponentFactoryBase")
+        val field = factory.declaredFields.firstOrNull { it.name == "systemUIInitializer" }
+        val initializer = field?.apply { isAccessible = true }?.get(null)
+        initializer?.call("getWMComponent")
+    }
+    val split = Split(this)
     val recents = RecentsBridge(this)
     private val sources = ConcurrentHashMap<String, Launch>()
 
@@ -427,6 +434,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         sidebar.hide()
         wheel.hide()
         decor.detach()
+        tasks.values.filter { it.shellFullscreen }.forEach { it.dispose() }
         val saved = ArrayList(tasks.values.toList().map { it.save() })
         return saved
     }
@@ -442,7 +450,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
         val id = info.taskId
         val existing = tasks[id]
-        if (existing != null && existing.token == info.tokenHandle) {
+        if (existing != null && existing.token == info.tokenHandle && !existing.shellFullscreen) {
             existing.leash.release()
             existing.leash = leash
             if (active()) decor.attach()
@@ -471,6 +479,8 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     fun vanish(info: RunningTaskInfo) {
         val task = tasks[info.taskId] ?: return
         if (task.token != info.tokenHandle) return
+        // A CHANGE leaves the freeform listener before its animation can start.
+        if (task.shellFullscreen) return
         task.dispose()
         // A launcher can move the existing task to fullscreen before Shell sees the reopen.
         val live =
@@ -552,6 +562,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     val flymeCutoutInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+    val flymeFullscreenInsets
+        get() = metrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
+        )
     val flymeNavigationInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
 

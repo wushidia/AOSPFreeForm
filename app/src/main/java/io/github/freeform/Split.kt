@@ -7,15 +7,9 @@ import java.util.Optional
 
 data class Pane(val id: Int, val position: Int, val bounds: RectF, val focused: Boolean)
 
-class Split(private val host: Windows, loader: ClassLoader) {
-    // Use the same Shell component as SystemUI, including after an LSPosed reload.
+class Split(private val host: Windows) {
     private val controller by lazy {
-        val factory = loader.loadClass("com.android.systemui.SystemUIAppComponentFactoryBase")
-        val field =
-            factory.declaredFields.firstOrNull { it.name == "systemUIInitializer" }
-                ?: return@lazy null
-        val initializer = field.apply { isAccessible = true }.get(null) ?: return@lazy null
-        val component = initializer.call("getWMComponent") ?: return@lazy null
+        val component = host.wmComponent ?: return@lazy null
         val impl =
             (component.call("getSplitScreen") as Optional<*>).orElse(null) ?: return@lazy null
         impl.field("this$0")

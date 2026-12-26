@@ -43,33 +43,20 @@ internal enum class FlymeMove(val millis: Long) {
             return
         }
         val dx = when (this) {
-            MINI_FULLSCREEN -> mode.at(s, .25f)
             PIN -> mode.at(s, .42f)
             MOVE_PIN -> pinX.at(s, .42f)
             RESTORE -> ease.at(s, .30f)
             else -> size
         }
         val dy = when (this) {
-            MINI_FULLSCREEN -> dx
             PIN, MOVE_PIN -> ease.at(s, .42f)
             RESTORE -> mode.at(s, .30f)
             else -> size
         }
         val x = mix(from.centerX(), to.centerX(), dx)
         val y = mix(from.centerY(), to.centerY(), dy)
-        // In fullscreen the live buffer is already laid out at display size.
-        // Interpolate its uniform scale and visible crop separately.
-        val w: Float
-        val h: Float
-        if (this == FULLSCREEN || this == MINI_FULLSCREEN) {
-            val startScale = max(from.width() / to.width(), from.height() / to.height())
-            val zoom = mix(startScale, 1f, size)
-            w = mix(from.width() / startScale, to.width(), size) * zoom
-            h = mix(from.height() / startScale, to.height(), size) * zoom
-        } else {
-            w = mix(from.width(), to.width(), size)
-            h = mix(from.height(), to.height(), size)
-        }
+        val w = mix(from.width(), to.width(), size)
+        val h = mix(from.height(), to.height(), size)
         out.set(x - w / 2, y - h / 2, x + w / 2, y + h / 2)
     }
 

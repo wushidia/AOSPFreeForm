@@ -77,6 +77,12 @@ class Change(private val token: Any) {
         transaction.call("setWindowingMode", token, value)
     }
 
+    fun fullscreen() {
+        mode(1)
+        bounds(Rect())
+        transaction.call("setAppBounds", token, null)
+    }
+
     fun fullscreenActivities(enabled: Boolean) {
         // The parent task keeps its actual windowing mode and bounds.
         transaction.call("setActivityWindowingMode", token, if (enabled) 1 else 0)
