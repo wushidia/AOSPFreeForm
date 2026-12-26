@@ -727,11 +727,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val initialBar = barFraction
         val small = mode == Mode.MINI && !pinning
         val show = mode == Mode.NORMAL && !exiting && !pinning
+        val fullscreen = host.config.flyme && expanding && to == RectF(host.screen)
         val move = when {
             !host.config.flyme || notification -> null
             slideOut -> FlymeMove.SLIDE_OUT
             slideIn -> FlymeMove.SLIDE_IN
-            expanding && to == RectF(host.screen) -> FlymeMove.FULLSCREEN
+            fullscreen -> if (small) FlymeMove.MINI_FULLSCREEN else FlymeMove.FULLSCREEN
             exiting && fade && small -> FlymeMove.DISMISS_PIN
             exiting && fade -> FlymeMove.CLOSE
             launch && show -> FlymeMove.OPEN
@@ -741,13 +742,16 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             abs(start.width() - to.width()) > 1f -> FlymeMove.RESIZE
             else -> FlymeMove.RETURN
         }
+        // Transform.applyTo divides the screen radius by zoom. Flyme interpolates
+        // the local leash radius, so project it back at each frame’s scale.
+        val startZoom = if (fullscreen) max(start.width() / to.width(), start.height() / to.height()) else 1f
         val initialDim = flymeDim
         if (move == FlymeMove.OPEN) {
             start.set(to)
             start.inset(to.width() * .05f, to.height() * .05f)
         }
         if (move == FlymeMove.CLOSE) to.inset(to.width() * .05f, to.height() * .05f)
-        if (move != null && initialDecor > 0f && (toMini || move == FlymeMove.FULLSCREEN))
+        if (move != null && initialDecor > 0f && (toMini || fullscreen))
             flymeExitBar = RectF(start)
         val duration = move?.millis ?: ms
         motion.play(
@@ -775,7 +779,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 val dimDuration = if (move == FlymeMove.CLOSE) .13f else .2f
                 flymeDim = mix(initialDim, if (show) 1f else 0f, if (end) 1f else (s / dimDuration).coerceAtMost(1f))
                 move.bounds(box, start, to, s, size, end)
-                if (move == FlymeMove.FULLSCREEN) flymeShadow = 1f - size
+                if (fullscreen) flymeShadow = 1f - size
             } else {
                 box.interpolate(start, to, if (end) 1f else spring(s, z, r), size)
             }
@@ -790,9 +794,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 )
             border = mix(initialBorder, if (small && !host.config.flyme) 1f else 0f, size)
             radius =
-                if (host.config.flyme) {
+                if (fullscreen) {
+                    val progress = move!!.radiusProgress(s, size)
+                    initialRadius / startZoom * (1f - progress) * mix(startZoom, 1f, size)
+                } else if (host.config.flyme) {
                     val destinationRadius = when {
-                        move == FlymeMove.FULLSCREEN -> 0f
                         mode == Mode.PINNED -> dp(9).toFloat()
                         else -> flymeRadius(to)
                     }
@@ -841,6 +847,33 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     fun enterOverview() {
         if (mode != Mode.NORMAL || !visible || exiting || pinningNow) return
         mini(true, host.safe.top.toFloat(), true)
+    }
+
+    // A dragged Flyme pin is already unfocused and on top. Keep its live
+    // position and release velocity rather than starting a new pin transition.
+    fun flingMini(goal: RectF, vx: Float, vy: Float) {
+        val fling = kotlin.math.hypot(vx, vy) > 1000f
+        val deceleration = 3000f * host.density
+        val x = goal.centerX() + if (fling) vx * abs(vx) / (2 * deceleration) else 0f
+        val y = goal.top + if (fling) vy * abs(vy) / (2 * deceleration) else 0f
+        right = x > host.screen.centerX()
+        val target = miniBox(right, y)
+        changed = SystemClock.uptimeMillis()
+        rememberPin(target)
+        settleTarget.set(target)
+        val start = RectF(box)
+        motion.play(900) { seconds, end ->
+            if (end) {
+                settleTarget.setEmpty()
+                box.set(target)
+            } else {
+                box.offsetTo(
+                    pinSpring(start.left, target.left, vx, seconds),
+                    pinSpring(start.top, target.top, vy, seconds),
+                )
+            }
+            render()
+        }
     }
 
     fun mini(onRight: Boolean, top: Float, overview: Boolean = false) {

@@ -2,17 +2,29 @@ package io.github.freeform
 
 import android.graphics.RectF
 import android.view.animation.PathInterpolator
-import kotlin.math.max
+import kotlin.math.*
 
 internal const val FLYME_ANIMATION_RATE = 120f
+
+// Unit-mass spring used by FlymePinFlingAnimationAdapter, with px/s initial velocity.
+internal fun pinSpring(start: Float, end: Float, velocity: Float, seconds: Float): Float {
+    val omega = sqrt(200f)
+    val decay = .75f * omega
+    val frequency = sqrt(200f - decay * decay)
+    val offset = start - end
+    val phase = frequency * seconds
+    return end + exp(-decay * seconds) *
+        (offset * cos(phase) + (velocity + decay * offset) / frequency * sin(phase))
+}
 
 // Timing from SunOS PopUpViewModeAnimation / PopUpViewVisibilityAnimation.
 // SunOS "Mini" is our NORMAL, "Pinned" is our MINI (not the edge handle).
 internal enum class FlymeMove(val millis: Long) {
     OPEN(500), CLOSE(130), DISMISS_PIN(300), PIN(520), MOVE_PIN(420), RESTORE(500),
-    FULLSCREEN(420), FROM_FULL(336), RESIZE(550), SLIDE_IN(400), SLIDE_OUT(200), RETURN(420);
+    FULLSCREEN(420), MINI_FULLSCREEN(400), FROM_FULL(336), RESIZE(550), SLIDE_IN(400), SLIDE_OUT(200), RETURN(420);
 
     fun scale(s: Float): Float = when (this) {
+        MINI_FULLSCREEN -> mode.at(s, .40f)
         OPEN -> open.at(s, .5f)
         CLOSE -> close.at(s, .13f)
         PIN -> pinScale.at(s, .52f)
@@ -31,12 +43,14 @@ internal enum class FlymeMove(val millis: Long) {
             return
         }
         val dx = when (this) {
+            MINI_FULLSCREEN -> mode.at(s, .25f)
             PIN -> mode.at(s, .42f)
             MOVE_PIN -> pinX.at(s, .42f)
             RESTORE -> ease.at(s, .30f)
             else -> size
         }
         val dy = when (this) {
+            MINI_FULLSCREEN -> dx
             PIN, MOVE_PIN -> ease.at(s, .42f)
             RESTORE -> mode.at(s, .30f)
             else -> size
@@ -47,7 +61,7 @@ internal enum class FlymeMove(val millis: Long) {
         // Interpolate its uniform scale and visible crop separately.
         val w: Float
         val h: Float
-        if (this == FULLSCREEN) {
+        if (this == FULLSCREEN || this == MINI_FULLSCREEN) {
             val startScale = max(from.width() / to.width(), from.height() / to.height())
             val zoom = mix(startScale, 1f, size)
             w = mix(from.width() / startScale, to.width(), size) * zoom
@@ -60,6 +74,7 @@ internal enum class FlymeMove(val millis: Long) {
     }
 
     fun radiusProgress(s: Float, size: Float) = when (this) {
+        MINI_FULLSCREEN -> mode.at(s, .25f)
         PIN, MOVE_PIN, RESTORE -> fadeCurve(s / .336f)
         else -> size
     }

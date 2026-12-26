@@ -337,7 +337,9 @@ class FlymeControls(private val host: Windows) {
                 t.follow.move(goal)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                velocity?.computeCurrentVelocity(1000)
+                if (hit.part == Part.PIN) {
+                    velocity?.computeCurrentVelocity(1000, ViewConfiguration.get(host.app).scaledMaximumFlingVelocity.toFloat())
+                } else velocity?.computeCurrentVelocity(1000)
                 val vx = velocity?.xVelocity ?: 0f
                 val vy = velocity?.yVelocity ?: 0f
                 val barVelocity = if (mirror) -vx else if (host.wideScreen) vx else vy
@@ -391,7 +393,7 @@ class FlymeControls(private val host: Windows) {
                         t.exit(true, end = RectF(goal).apply { offsetTo(left, if (up) -height() else host.screen.height().toFloat()) })
                     }
                     host.config.edge && ((hit.part == Part.PIN && (side || outside > .33f)) || (hit.part == Part.BAR && !host.wideScreen && side)) -> t.pin(right, goal.centerY())
-                    hit.part == Part.PIN -> t.mini(right, goal.top)
+                    hit.part == Part.PIN -> t.flingMini(goal, vx, vy)
                     hit.part == Part.BAR && barVelocity < -fling -> t.flymeMini()
                     hit.part == Part.BAR && barVelocity > fling -> t.exit(false)
                     hit.part == Part.BAR -> t.rollback(origin)
