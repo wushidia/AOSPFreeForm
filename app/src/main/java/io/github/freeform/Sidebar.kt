@@ -211,7 +211,7 @@ class Sidebar(private val host: Windows) {
     }
 
     fun ensure() {
-        if (handle == null && host.config.sidebar && host.active()) refresh()
+        if (handle == null && host.config.sidebar && !host.config.flyme && host.active()) refresh()
     }
 
     private fun updateColors(config: Configuration) {
@@ -224,7 +224,7 @@ class Sidebar(private val host: Windows) {
     fun refresh() {
         hide()
         val cfg = host.config
-        if (!host.active() || !cfg.sidebar) return
+        if (!host.active() || !cfg.sidebar || cfg.flyme) return
         updateColors(ctx.resources.configuration)
         val wide = host.wideScreen
         right = host.dockRight
@@ -719,19 +719,10 @@ class Sidebar(private val host: Windows) {
         if (open) {
             val owner = panel
             if (apps.isEmpty())
-                ForkJoinPool.commonPool().execute {
-                    val sorted =
-                        host
-                            .launchers()
-                            .map {
-                                App(it.activityInfo.applicationInfo, it.loadLabel(pm).toString())
-                            }
-                            .sortedWith(compareBy(Collator.getInstance()) { it.label })
-                    host.main.post {
-                        if (owner === panel) {
-                            apps = sorted
-                            filter()
-                        }
+                host.catalog.load { entries ->
+                    if (owner === panel) {
+                        apps = entries.map { App(it.info.activityInfo.applicationInfo, it.label) }
+                        filter()
                     }
                 }
             else filter()

@@ -8,6 +8,9 @@ const val APP_LIST = "$PACKAGE.LAUNCHERS"
 const val OPEN = "$PACKAGE.OPEN"
 const val GROUP = "windows"
 
+internal val flymeSizeRange = 60..95
+internal const val FLYME_DEFAULT_SIZE = 80
+
 data class Config(
     val enabled: Boolean = true,
     val density: Int = 100,
@@ -27,9 +30,35 @@ data class Config(
     val widePosition: Int = position,
     val names: Boolean = true,
     val apps: List<String> = emptyList(),
+    val theme: String = "original",
+    val flymeCorners: Boolean = true,
+    val flymeApps: List<String> = emptyList(),
+    val flymeWheelHaptics: Boolean = true,
+    val flymeWheelDismissOnRelease: Boolean = false,
+    val flymeFullscreenDirect: Boolean = true,
+    val flymeRemoveOnClose: Boolean = false,
+    val flymeDoubleTapOutside: Boolean = false,
+    val flymeSize: Int = FLYME_DEFAULT_SIZE,
+    val flymePortraitNotification: Boolean = false,
+    val flymeLandscapeNotification: Boolean = true,
+    val flymeMultiRing: Boolean = false,
 ) {
+    val flyme get() = theme == "flyme"
+
     fun save(p: SharedPreferences) {
         p.edit()
+            .putString("theme", theme)
+            .putBoolean("flymeCorners", flymeCorners)
+            .putBoolean("flymeMultiRing", flymeMultiRing)
+            .putBoolean("flymeWheelHaptics", flymeWheelHaptics)
+            .putBoolean("flymeWheelDismissOnRelease", flymeWheelDismissOnRelease)
+            .putBoolean("flymeFullscreenDirect", flymeFullscreenDirect)
+            .putBoolean("flymeRemoveOnClose", flymeRemoveOnClose)
+            .putBoolean("flymeDoubleTapOutside", flymeDoubleTapOutside)
+            .putInt("flymeSize", flymeSize)
+            .putBoolean("flymePortraitNotification", flymePortraitNotification)
+            .putBoolean("flymeLandscapeNotification", flymeLandscapeNotification)
+            .putString("flymeMenuItems", flymeApps.joinToString(","))
             .putBoolean("enabled", enabled)
             .putInt("density", density)
             .putInt("width", width)
@@ -72,6 +101,18 @@ data class Config(
                 p.getInt("widePosition", p.getInt("position", 45)),
                 p.getBoolean("names", true),
                 p.getString("apps", "")!!.split(',').filter(String::isNotEmpty),
+                if (p.getString("theme", "original") == "flyme") "flyme" else "original",
+                p.getBoolean("flymeCorners", true),
+                p.getString("flymeMenuItems", p.getString("apps", ""))!!.split(',').filter(String::isNotEmpty),
+                p.getBoolean("flymeWheelHaptics", true),
+                p.getBoolean("flymeWheelDismissOnRelease", false),
+                p.getBoolean("flymeFullscreenDirect", p.getBoolean("flymeLandscapeDirect", true)),
+                p.getBoolean("flymeRemoveOnClose", false),
+                p.getBoolean("flymeDoubleTapOutside", false),
+                p.getInt("flymeSize", FLYME_DEFAULT_SIZE).coerceIn(flymeSizeRange),
+                p.getBoolean("flymePortraitNotification", false),
+                p.getBoolean("flymeLandscapeNotification", true),
+                p.getBoolean("flymeMultiRing", false),
             )
     }
 }

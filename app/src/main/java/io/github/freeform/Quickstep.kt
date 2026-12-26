@@ -20,6 +20,7 @@ class Quickstep(
     private var overview = WeakReference<View>(null)
     val cards = Cards()
     private val gesture = OverviewGesture(this)
+    internal val flymeViewport get() = gesture.viewport
     private val moduleResources by lazy { app.packageManager.getResourcesForApplication(PACKAGE) }
     val enabled
         get() = prefs.getBoolean("enabled", true)
@@ -60,6 +61,7 @@ class Quickstep(
     }
 
     fun install(entry: Entry, saved: Bundle?) {
+        installFlymeCorners(entry, this, loader)
         val prefix = "com.android.quickstep."
         val recents = loader.loadClass(prefix + "views.RecentsView")
         val task = loader.loadClass(prefix + "views.TaskView")
@@ -271,6 +273,7 @@ private class OverviewGesture(private val host: Quickstep) {
     private val crop = Rect()
     private var radius = 0f
     private var progress = 0f
+    private var flymeSwipe = false
     private var split = false
     private var covered = false
 
@@ -322,9 +325,10 @@ private class OverviewGesture(private val host: Quickstep) {
         )
         matrix.postScale(scale, scale, live.centerX(), live.top)
         matrix.postTranslate(box.centerX() - live.centerX(), box.top - live.top)
-        radius = mix(radius, (if (split) 20 else 12) * host.app.resources.displayMetrics.density, p)
+        radius = if (flymeSwipe) mix(radius, minOf(box.width(), box.height()) / 16f, p)
+            else mix(radius, (if (split) 20 else 12) * host.app.resources.displayMetrics.density, p)
         applyFrame(surface)
-        if (target != 0)
+        if (!flymeSwipe && target != 0)
             host.signal("outline", taskId) {
                 putExtra("rect", RectF(box))
                 putExtra("radius", radius)
@@ -351,13 +355,14 @@ private class OverviewGesture(private val host: Quickstep) {
         matrix.set(simulator.call("getCurrentMatrix") as Matrix)
         (simulator.call("getCurrentCropRect") as RectF).roundOut(crop)
         radius = matrix.mapRadius(simulator.call("getCurrentCornerRadius") as Float)
-        host.signal("hold", taskId)
+        host.signal(if (flymeSwipe) "flyme-hold" else "hold", taskId)
     }
 
     fun motion(consumer: Any, e: MotionEvent) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 cancel()
+                flymeSwipe = host.prefs.getString("theme", "original") == "flyme"
                 bounds = viewport
                 downX = e.x - (bounds?.left ?: 0f)
                 downY = e.y - (bounds?.top ?: 0f)
@@ -376,6 +381,7 @@ private class OverviewGesture(private val host: Quickstep) {
                 if (w == 0f || h == 0f) return
                 val x = e.x - (bounds?.left ?: 0f)
                 val y = e.y - (bounds?.top ?: 0f)
+                val flyme = flymeSwipe
                 if (!armed) {
                     if (downY - y < h * .20f) return
                     handler = interaction
@@ -387,7 +393,11 @@ private class OverviewGesture(private val host: Quickstep) {
                     if (taskId < 0) return
                     val corner = x > w * .64f && x - downX > w * .08f && y < h * .54f
                     val paused = interaction.field("mHasMotionEverBeenPaused") == true
-                    if (corner || paused) {
+                    if (flyme) {
+                        if (y > h * .40f) return
+                        main.removeCallbacks(show)
+                        show.run()
+                    } else if (corner || paused) {
                         main.removeCallbacks(show)
                         show.run()
                     } else if (
@@ -400,8 +410,12 @@ private class OverviewGesture(private val host: Quickstep) {
                     }
                     if (!armed) return
                 }
+                // Commit when the finger reaches the preview card, not the status bar.
+                val cardHeight = h * .25f
+                val commitY = if (flyme) cardHeight + h * .05f else 0f
                 val next =
                     when {
+                        flyme -> if (y <= commitY) 1 else 0
                         y > h * .25f -> 0
                         x > w * .70f -> 1
                         x < w * .30f -> -1
@@ -409,9 +423,19 @@ private class OverviewGesture(private val host: Quickstep) {
                     }
                 val nx = x / w
                 val ny = y / h
-                split = nx < .5f
+                split = !flyme && nx < .5f
                 val distance = if (split) 1 - nx else nx
-                val u = minOf((distance - .64f) / .20f, (.54f - ny) / .38f).coerceIn(0f, 1f)
+                // Flyme keeps a scaled live card under the finger until release.
+                // No edge destination or split-screen target during the drag.
+                val u = if (flyme) {
+                    val halfW = w * .125f
+                    val halfH = cardHeight * .5f
+                    val cx = x.coerceIn(halfW, w - halfW)
+                    val top = h * (.10f + ny.coerceIn(0f, .40f) * .25f)
+                    mini.set(cx - halfW, top, cx + halfW, top + 2 * halfH)
+                    ((h * .40f - y) / (h * .40f - commitY)).coerceIn(0f, 1f)
+                }
+                    else minOf((distance - .64f) / .20f, (.54f - ny) / .38f).coerceIn(0f, 1f)
                 progress = u * u * (3 - 2 * u)
                 if (target == next) return
                 target = next
@@ -419,6 +443,7 @@ private class OverviewGesture(private val host: Quickstep) {
                     entered = true
                     root?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
+                if (flyme) return
                 host.signal(
                     when (next) {
                         1 -> "hover"

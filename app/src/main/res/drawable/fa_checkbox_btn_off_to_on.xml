@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector android:drawable="@drawable/flyme_check_circle"
+  xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt">
+    <target android:name="anim_path" android:animation="@animator/flyme_check_stroke" />
+    <target android:name="anim_alpha" android:animation="@animator/flyme_check_fill" />
+</animated-vector>

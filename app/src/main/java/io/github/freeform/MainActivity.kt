@@ -1,6 +1,7 @@
 package io.github.freeform
 
 import android.os.Bundle
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -28,6 +29,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -82,10 +84,30 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Keep the system splash until the first real preferences are composed.
+        val decor = window.decorView
+        val startup = ViewTreeObserver.OnPreDrawListener { false }
+        decor.viewTreeObserver.addOnPreDrawListener(startup)
         setContent {
+            val service by (application as FreeformApp).service.collectAsState()
+            var waiting by remember { mutableStateOf(service == null) }
+            if (waiting) {
+                if (service == null) {
+                    // An inactive module never receives onServiceBind.
+                    LaunchedEffect(Unit) {
+                        kotlinx.coroutines.delay(1000)
+                        waiting = false
+                    }
+                    return@setContent
+                }
+                SideEffect { waiting = false }
+            }
+            DisposableEffect(Unit) {
+                decor.viewTreeObserver.removeOnPreDrawListener(startup)
+                onDispose { }
+            }
             val dark = isSystemInDarkTheme()
             MishkaTheme(dark) {
-                val service by (application as FreeformApp).service.collectAsState()
                 val prefs = remember(service) {
                     service?.getRemotePreferences(GROUP)
                         ?: getSharedPreferences(GROUP, MODE_PRIVATE)
@@ -130,7 +152,8 @@ private fun FreeformContent(config: Config, service: XposedService?, edit: (Conf
         CompositionLocalProvider(LocalTopLayer provides topLayer) {
             Box(Modifier.fillMaxSize()) {
                 PageBackdropBox(Modifier.fillMaxSize()) {
-                    MainPage(config, service, edit)
+                    if (config.flyme) io.github.freeform.ui.FlymeModulePage(config, edit)
+                    else MainPage(config, service, edit)
                 }
                 TopLayerHost(topLayer)
             }

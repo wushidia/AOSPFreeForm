@@ -20,6 +20,9 @@ class DockPreferences : BroadcastReceiver() {
                     editor.putInt("widePosition", intent.getIntExtra("widePosition", 45))
                 }
                 intent.getStringExtra("apps")?.let { editor.putString("apps", it) }
+                intent.getStringExtra("flymeMenuItems")?.let { editor.putString("flymeMenuItems", it) }
+                if (intent.hasExtra("flymeSize"))
+                    editor.putInt("flymeSize", intent.getIntExtra("flymeSize", FLYME_DEFAULT_SIZE).coerceIn(flymeSizeRange))
                 editor.apply()
             } finally {
                 result.finish()
@@ -43,6 +46,8 @@ fun Windows.saveDock(next: Config) {
             .putExtra("wideRight", next.wideRight)
     }
     if (next.apps != config.apps) msg.putExtra("apps", next.apps.joinToString(","))
+    if (next.flymeApps != config.flymeApps) msg.putExtra("flymeMenuItems", next.flymeApps.joinToString(","))
+    if (next.flymeSize != config.flymeSize) msg.putExtra("flymeSize", next.flymeSize)
     config = next
     app.sendBroadcast(msg)
 }

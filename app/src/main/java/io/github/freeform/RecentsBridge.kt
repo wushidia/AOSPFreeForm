@@ -117,6 +117,10 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
             var blend = 0f
             var radius = 0f
             var targets = 0f
+            private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textAlign = Paint.Align.CENTER
+            }
 
             private fun target(c: Canvas, x: Float, mini: Boolean) {
                 val u = minOf(width, height) / 1200f
@@ -147,6 +151,11 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                                 addRoundRect(t.visual, t.radius, t.radius, Path.Direction.CW)
                             }
                         )
+                }
+                if (flymeSwipe && !landing) {
+                    hintPaint.textSize = host.density * 13f
+                    canvas.drawText("停顿将应用悬浮", width * .5f, host.dp(57).toFloat(), hintPaint)
+                    return
                 }
                 if (targets > 0f) {
                     val x = minOf(width, height) * 176f / 1200
@@ -179,6 +188,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
     private val contentMotion = Motion()
     private var showing = false
     private var attached = false
+    private var flymeSwipe = false
     private var hotId = -1
     private var landing = false
     private var prepared = emptyList<FloatingTask>()
@@ -283,6 +293,10 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         }
         if (!host.active()) return
         when (event) {
+            "flyme-corner" -> {
+                val e = intent.getParcelableExtra("motion", MotionEvent::class.java) ?: return
+                try { host.wheel.motion(e, intent.getBooleanExtra("navHidden", false)) } finally { e.recycle() }
+            }
             "overview" -> {
                 overview = true
                 prepared = emptyList()
@@ -306,6 +320,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                     options(host.contentBounds(bounds)).toBundle(),
                 )
             }
+            "flyme-hold" -> begin(id, flyme = true)
             "hold" -> begin(id)
             "hover",
             "split",
@@ -349,10 +364,16 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         curtain.invalidate()
     }
 
-    private fun begin(id: Int) {
+    private fun begin(id: Int, flyme: Boolean = false) {
         clear(keepAttached = true)
         hotId = id
+        flymeSwipe = flyme
         curtain.box.setEmpty()
+        if (flyme) {
+            show()
+            curtain.image = taskSnapshot(id)
+            return
+        }
         val task = host.recentTasks().firstOrNull { it.taskId == id }
         val logical = task?.let(host::frameFor) ?: host.launchBounds()
         val dest = host.miniDestination(logical, true, host.screen.height() * .087f)
@@ -387,7 +408,8 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         val radius = curtain.radius
         val border = curtain.border
         val targets = curtain.targets
-        follow.move(dest)
+        val release = if (flymeSwipe) RectF(curtain.box) else null
+        if (release == null) follow.move(dest)
         // Resize behind the opaque preview while it is still moving. The last
         // part of the spring must already show the destination layout.
         Log.i(TAG, "mini from recents $hotId from ${curtain.box} to $dest")
@@ -398,12 +420,19 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
             }
         }
         motion.play(
-            505,
+            if (release != null) FlymeMove.MOVE_PIN.millis else 505,
             {
                 landed = true
                 handoff()
             },
         ) { s, end ->
+            if (release != null) {
+                val move = FlymeMove.MOVE_PIN
+                move.bounds(curtain.box, release, dest, s, move.scale(s), end)
+                curtain.radius = minOf(curtain.box.width(), curtain.box.height()) / 16f
+                curtain.invalidate()
+                return@play
+            }
             val p = if (end) 1f else spring(s, .95f, .4f)
             if (end) {
                 follow.stop()
@@ -528,6 +557,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         host.main.removeCallbacks(resizeTimeout)
         host.main.removeCallbacks(frameReady)
         hotId = -1
+        flymeSwipe = false
         controlsReady = false
         drawn = false
         waiting = false

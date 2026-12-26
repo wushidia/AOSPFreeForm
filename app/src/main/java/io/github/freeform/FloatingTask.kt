@@ -48,6 +48,50 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     val caption = TaskCaption(this)
     val icon = info.baseActivity?.let { host.app.packageManager.getApplicationIcon(it.packageName) }
     var mode = Mode.NORMAL
+    var flymePinLarge = false
+        private set
+    var flymeWideRight = false
+        private set
+    private fun taskGeometry(landscape: Boolean, size: Int = host.config.flymeSize) = host.flymeGeometry(
+        landscape, (info.field("topActivityInfo") as? android.content.pm.ActivityInfo).flymeScreenRatio(),
+        info.baseIntent.flymeSpecialSize(), size, onRight = flymeWideRight,
+    )
+
+    fun flymeResizeFrame(size: Int) = taskGeometry(landscape, size).visible
+
+    private fun pinRange(): Pair<Float, Float> {
+        val top = max(host.safe.top.toFloat(), host.density * if (host.wideScreen) 16f else 42.67f)
+        val bottom = host.screen.height() - dp(if (host.wideScreen) 16 else 110) - miniBox(right, top).height()
+        return top to max(top, bottom)
+    }
+
+    // The session default is shared, but rotation must preserve each task's own anchor.
+    private var miniAnchor = 0f
+    private var handleAnchor = .5f
+
+    private fun rememberPin(frame: RectF) {
+        val (top, bottom) = pinRange()
+        val ratio = if (bottom == top) 0f else ((frame.top - top) / (bottom - top)).coerceIn(0f, 1f)
+        miniAnchor = ratio
+        host.flymePinPosition = FlymePinPosition(right, ratio)
+    }
+
+    fun flymeMini() {
+        val (top, bottom) = pinRange()
+        val last = host.flymePinPosition
+        val side = if (host.wideScreen) flymeWideRight else last?.right ?: true
+        mini(side, mix(top, bottom, last?.ratio ?: 0f))
+    }
+
+    fun resizeFlymePin(large: Boolean, origin: RectF) {
+        if (mode != Mode.MINI || !host.config.flyme || flymePinLarge == large) return
+        flymePinLarge = large
+        val height = miniBox(right, origin.top).height()
+        val top = if (origin.centerY() > host.screen.centerY()) origin.bottom - height else origin.top
+        val target = miniBox(right, top)
+        rememberPin(target)
+        animate(target)
+    }
     var from = Mode.NORMAL
     var right = true
     var opening = false
@@ -63,7 +107,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         private set
 
     var exiting = false
+    private var removing = false
     var moving = false
+    var flymeDim = 0f
+        private set
     var alpha = 1f
     val box = RectF()
     val normal = RectF()
@@ -106,6 +153,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private val hideTip = Runnable { corner(false) }
 
     private fun tip() {
+        if (host.config.flyme) return
         host.main.removeCallbacks(showTip)
         host.main.removeCallbacks(hideTip)
         host.main.postDelayed(showTip, 450)
@@ -142,13 +190,25 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private var lastDirection: Int? = null
 
     private var pinningNow = false
+    private val handleFade = android.view.animation.PathInterpolator(.42f, 0f, .58f, 1f)
+    var handleAlpha = 0f
+        private set
+    var flymeHandle: RectF? = null
+        private set
     var snapshot: Bitmap? = null
         private set
 
+    var flymeExitBar: RectF? = null
+        private set
+    var flymeBarScale = 1f
+        private set
     var snapshotAlpha = 0f
         private set
 
     internal val settleTarget = RectF()
+    internal val animatingFrame get() = moving || !settleTarget.isEmpty
+    private var rateRequested = false
+    internal val animatingExit get() = exiting && animatingFrame
     val inMotion
         get() = moving || !settleTarget.isEmpty || exiting || pinningNow
 
@@ -196,7 +256,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     val visual: RectF
         get() {
             val r = RectF(box)
-            if (host.ime == 0 || mode != Mode.NORMAL || !info.focused || exiting) return r
+            if (host.config.flyme || host.ime == 0 || mode != Mode.NORMAL || !info.focused || exiting) return r
             val limit = host.ime - dp(8)
             if (r.bottom <= limit) return r
             val top = host.safe.top
@@ -214,11 +274,15 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
 
     fun begin(mini: Boolean, saved: Bundle?, source: Launch?) {
+        flymeWideRight = saved?.getBoolean("flymeWideRight") ?: (source?.wheelRight == true)
         if (shareEntry != null && info.baseActivity == shareEntry)
             host.relays[id] = Relay(shareEntry, caption)
         else if (temporary && info.field("isTopActivityTransparent") == true)
             info.topActivity?.let { host.relays[id] = Relay(it, caption) }
         if (saved != null) {
+            flymePinLarge = saved.getBoolean("flymePinLarge", false)
+            miniAnchor = saved.getFloat("miniAnchor")
+            handleAnchor = saved.getFloat("handleAnchor", .5f)
             mode = Mode.valueOf(saved.getString("mode")!!)
             from = Mode.valueOf(saved.getString("from")!!)
             right = saved.getBoolean("right")
@@ -226,24 +290,36 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             box.set(saved.getParcelable("box", RectF::class.java)!!)
             normal.set(saved.getParcelable("normal", RectF::class.java)!!)
             logical.set(saved.getParcelable("logical", Rect::class.java)!!)
+            if (host.config.flyme && saved.getInt("flymeGeometryVersion", 0) < 4) {
+                val g = taskGeometry(lastDirection == 2)
+                logical.set(g.logical)
+                normal.set(g.visible)
+                syncBounds()
+                box.set(destination())
+            }
             configure()
         } else {
             val orientation =
                 (info.field("topActivityInfo") as? android.content.pm.ActivityInfo)
                     ?.screenOrientation
             lastDirection = requestedDirection(orientation)
-            val bounds = host.frameFor(info)
             val a = host.safe
-            val scale = host.initialScale(bounds.width(), bounds.height())
-            logical.set(bounds)
-            val stagger = (host.tasks.size - 1) * dp(14)
-            val dx = if (!host.wideScreen) 0 else if (host.dockRight) -stagger else stagger
-            normal.set(
-                bounds.left + dx.toFloat(),
-                bounds.top + stagger.toFloat(),
-                bounds.left + dx + bounds.width() * scale,
-                bounds.top + stagger + bounds.height() * scale,
-            )
+            if (host.config.flyme) {
+                val g = taskGeometry(lastDirection == 2)
+                logical.set(g.logical)
+                normal.set(g.visible)
+            } else {
+                val bounds = host.frameFor(info)
+                val scale = host.initialScale(bounds.width(), bounds.height())
+                logical.set(bounds)
+                val stagger = (host.tasks.size - 1) * dp(14)
+                val dx = if (!host.wideScreen) 0 else if (host.dockRight) -stagger else stagger
+                normal.set(
+                    bounds.left + dx.toFloat(), bounds.top + stagger.toFloat(),
+                    bounds.left + dx + bounds.width() * scale,
+                    bounds.top + stagger + bounds.height() * scale,
+                )
+            }
             if (source?.drop != null)
                 normal.offsetTo(
                     source.drop.x - normal.width() / 2,
@@ -256,6 +332,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             if (source?.origin != Origin.HOT) configure()
         }
         stableStyle()
+        if (host.config.flyme) Log.i(TAG, "Flyme geometry $id logical=$logical normal=$normal scale=$scale")
         if (saved == null) {
             val target = RectF(box)
             if (source?.origin == Origin.HOT) {
@@ -267,6 +344,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 radius = 0f
                 decorAlpha = 0f
                 animate(target, 684, .95f, .32f, previous = source.frame, linkage = true)
+            } else if (host.config.flyme && !mini && source?.icon == true) {
+                alpha = 0f
+                flymeDim = 0f
+                decorAlpha = 0f
+                animate(target, launch = true)
             } else if (source?.notification == true) {
                 box.set(source.rect)
                 radius = dp(20).toFloat()
@@ -282,6 +364,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 decorAlpha = 0f
                 // Start on the destination page. A translucent sheet that never
                 // starts another activity still needs to become interactive.
+                flymeDim = 0f
                 pendingShare = info.baseIntent.shareRequest && host.relays.containsKey(id)
                 if (pendingShare) host.main.postDelayed(showTranslucentSheet, 1500)
                 else animate(target, 380, launch = true)
@@ -330,6 +413,16 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     fun reconfigure(rotated: Boolean = false) {
         if (exiting) return
         cancel()
+        if (host.config.flyme) {
+            val g = taskGeometry(lastDirection == 2)
+            logical.set(g.logical)
+            normal.set(g.visible)
+            clamp(normal)
+            syncBounds()
+            configure()
+            animate(destination(), 453, pinning = mode == Mode.PINNED)
+            return
+        }
         val bounds = host.launchBounds(lastDirection == 2)
         val s = host.initialScale(bounds.width(), bounds.height())
         logical.set(bounds)
@@ -373,6 +466,16 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     private fun rotateTo(direction: Int, orientation: Int, previous: Bitmap?) {
         val old = if (mode == Mode.NORMAL) RectF(box) else RectF(normal)
+        if (host.config.flyme) {
+            val g = taskGeometry(orientation == 2)
+            normal.set(g.visible)
+            clamp(normal)
+            logical.set(g.logical)
+            syncBounds()
+            configure()
+            animate(destination(), 453, pinning = mode == Mode.PINNED, previous = previous)
+            return
+        }
         val target = host.launchBounds(orientation == 2)
         val s = host.initialScale(target.width(), target.height())
         val w = target.width() * s
@@ -398,20 +501,54 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private fun destination() =
         when (mode) {
             Mode.NORMAL -> RectF(normal)
-            Mode.MINI -> miniBox(right, box.top)
-            Mode.PINNED -> bubbleBox(right, box.centerY())
+            Mode.MINI -> if (host.config.flyme) {
+                val (top, bottom) = pinRange()
+                miniBox(right, mix(top, bottom, miniAnchor))
+            } else miniBox(right, box.top)
+            Mode.PINNED -> bubbleBox(right, if (host.config.flyme) handleAnchor * host.screen.height() else box.centerY())
         }
 
+    fun themeChanged() {
+        host.main.removeCallbacks(showTip)
+        host.main.removeCallbacks(hideTip)
+        hint.stop()
+        press.stop()
+        corner = 0f
+        hold = 0f
+        cancel()
+        stableStyle()
+        if (host.config.flyme) {
+            val geometry = taskGeometry(landscape)
+            logical.set(geometry.logical)
+            normal.set(geometry.visible)
+            syncBounds()
+            configure()
+        } else {
+            reconfigure()
+        }
+        box.set(destination())
+        render()
+    }
+
+    // Flyme 1200 px capture: ~60 px on the 960 px client, ~21 px on the 336 px mini.
+    private fun flymeRadius(frame: RectF) = min(frame.width(), frame.height()) / 16f
+
     private fun stableStyle() {
-        border = if (mode == Mode.MINI) 1f else 0f
+        border = if (mode == Mode.MINI && !host.config.flyme) 1f else 0f
         cover = if (mode == Mode.PINNED) 1f else 0f
-        radius = dp(if (mode == Mode.MINI) 12 else 18).toFloat()
+        radius = if (host.config.flyme) {
+            if (mode == Mode.PINNED) dp(9).toFloat()
+            else flymeRadius(box)
+        } else dp(if (mode == Mode.MINI) 12 else 18).toFloat()
         decorAlpha = if (mode == Mode.NORMAL) 1f else 0f
+        flymeDim = decorAlpha
         barFraction = if (landscape) .21f else .32f
     }
 
     fun clamp(r: RectF) {
-        val a = host.safe
+        // FlymeGeometry already reserves the controls and positions the window.
+        // Applying the stock safe area again shrinks the task after rotation.
+        val a = if (host.config.flyme) host.screen else host.safe
         r.offsetTo(
             r.left.coerceIn(a.left.toFloat(), max(a.left.toFloat(), a.right - r.width())),
             r.top.coerceIn(a.top.toFloat(), max(a.top.toFloat(), a.bottom - r.height())),
@@ -422,28 +559,53 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun bubbleBox(onRight: Boolean, center: Float): RectF {
         val a = host.safe
+        if (host.config.flyme) {
+            val w = dp(24).toFloat()
+            val h = dp(86).toFloat()
+            val x = if (onRight) host.screen.width() - w else 0f
+            val y = (center - h / 2).coerceIn(a.top.toFloat(), a.bottom - h)
+            return RectF(x, y, x + w, y + h)
+        }
         val d = dp(64).toFloat()
         val x = if (onRight) host.screen.width() - dp(24).toFloat() else -dp(40).toFloat()
         val y = (center - d / 2).coerceIn(a.top.toFloat(), a.bottom - d)
         return RectF(x, y, x + d, y + d)
     }
 
+    private var flymeShadow = 1f
+
     fun render() {
         if (!leash.isValid || host.tasks[id] !== this) return
         val w = logical.width()
         val h = logical.height()
         val frame = visual
+        if (moving && host.config.flyme && mode != Mode.PINNED) {
+            radius = flymeRadius(frame)
+            if (mode == Mode.NORMAL) {
+                val ratio = (frame.width() / normal.width()).coerceIn(0f, 1f)
+                flymeDim = ratio
+                decorAlpha = ((ratio - .65f) / .35f).coerceIn(0f, 1f)
+            }
+        }
         val sx = frame.width() / w
         val sy = frame.height() / h
         // The app has already laid out for the destination. Reveal it without stretching.
         val zoom = max(sx, sy)
         val crop = Rect(0, 0, w, h)
         val cropToFrame = expanding || notificationOpening
-        if (cropToFrame)
+        if (host.config.flyme && expanding) {
+            val visibleWidth = (box.width() / zoom).roundToInt().coerceIn(1, w)
+            val visibleHeight = (box.height() / zoom).roundToInt().coerceIn(1, h)
+            val left = (w - visibleWidth) / 2
+            // Reveal the fullscreen layout from the top rather than clipping
+            // the app's toolbar out of the first frames on tall displays.
+            crop.set(left, 0, left + visibleWidth, visibleHeight)
+        } else if (cropToFrame) {
             crop.inset(
                 ((w - box.width() / zoom) / 2).roundToInt(),
                 ((h - box.height() / zoom) / 2).roundToInt(),
             )
+        }
         val t =
             Transform(
                 leash,
@@ -455,6 +617,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 else
                     dp(60) *
                         (1 + border / 3) *
+                        flymeShadow *
                         (1 - cover) *
                         alpha *
                         host.recents.reveal(id) *
@@ -469,12 +632,23 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val transaction = SurfaceControl.Transaction()
         t.applyTo(transaction)
         caption.apply(transaction, t)
-        if (
-            snapshot == null && !notificationOpening && host.recents.reveal(id) == 1f ||
-                host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) != true
-        )
+        val highRate = host.config.flyme && animatingFrame
+        if (highRate != rateRequested) {
+            rateRequested = highRate
+            if (highRate) transaction.setFrameRate(leash, FLYME_ANIMATION_RATE,
+                android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                android.view.Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            else transaction.clearFrameRate(leash)
+        }
+        // The Flyme scrim has a moving cutout. Submit the leash with that
+        // drawing, or the previous frame's hole remains visible during a drag.
+        val syncDecor = host.config.flyme && flymeDim > 0f ||
+            snapshot != null || notificationOpening || host.recents.reveal(id) != 1f
+        if (!syncDecor || host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) != true) {
+            if (highRate) transaction.matchAnimationFrame()
             transaction.use { it.apply() }
-        host.decor.changed()
+        }
+        host.decor.frameChanged(this)
     }
 
     fun startDrag() {
@@ -489,6 +663,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         opening = false
         notificationOpening = false
         motion.stop()
+        flymeHandle = null
+        flymeExitBar = null
+        flymeBarScale = 1f
+        flymeShadow = 1f
         finishTransition()
         follow.stop()
         settleTarget.setEmpty()
@@ -507,11 +685,14 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         sizeZ: Float = z,
         sizeR: Float = r,
         pinning: Boolean = false,
+        fromHandle: Boolean = false,
         fade: Boolean = false,
         previous: Bitmap? = null,
         linkage: Boolean = false,
         launch: Boolean = false,
         notification: Boolean = false,
+        leavingMini: Boolean = false,
+        toMini: Boolean = false,
         transitionFinish: (() -> Unit)? = null,
         done: () -> Unit = {},
     ) {
@@ -526,17 +707,55 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val to = RectF(target)
         settleTarget.set(to)
         val start = RectF(box)
+        // The task slides horizontally at full size. Only the independent handle fades.
+        val slideOut = host.config.flyme && pinning && mode != Mode.PINNED
+        val slideIn = host.config.flyme && fromHandle
+        if (slideOut) {
+            flymeHandle = RectF(to)
+            to.set(start)
+            to.offsetTo(if (right) host.screen.width().toFloat() else -start.width(), start.top)
+        } else if (slideIn) {
+            flymeHandle = RectF(start)
+            start.set(to)
+            start.offsetTo(if (right) host.screen.width().toFloat() else -to.width(), to.top)
+            box.set(start)
+        }
         val initialCover = cover
         val initialBorder = border
         val initialDecor = decorAlpha
-        val initialRadius = radius
+        val initialRadius = if (host.config.flyme) min(radius, min(box.width(), box.height()) / 2) else radius
         val initialBar = barFraction
         val small = mode == Mode.MINI && !pinning
         val show = mode == Mode.NORMAL && !exiting && !pinning
+        val move = when {
+            !host.config.flyme || notification -> null
+            slideOut -> FlymeMove.SLIDE_OUT
+            slideIn -> FlymeMove.SLIDE_IN
+            expanding && to == RectF(host.screen) -> FlymeMove.FULLSCREEN
+            exiting && fade && small -> FlymeMove.DISMISS_PIN
+            exiting && fade -> FlymeMove.CLOSE
+            launch && show -> FlymeMove.OPEN
+            linkage -> FlymeMove.FROM_FULL
+            leavingMini -> FlymeMove.RESTORE
+            toMini -> FlymeMove.pin(start, to)
+            abs(start.width() - to.width()) > 1f -> FlymeMove.RESIZE
+            else -> FlymeMove.RETURN
+        }
+        val initialDim = flymeDim
+        if (move == FlymeMove.OPEN) {
+            start.set(to)
+            start.inset(to.width() * .05f, to.height() * .05f)
+        }
+        if (move == FlymeMove.CLOSE) to.inset(to.width() * .05f, to.height() * .05f)
+        if (move != null && initialDecor > 0f && (toMini || move == FlymeMove.FULLSCREEN))
+            flymeExitBar = RectF(start)
+        val duration = move?.millis ?: ms
         motion.play(
-            ms,
+            duration,
             {
                 pinningNow = false
+                flymeHandle = null
+                flymeExitBar = null
                 finishTransition()
                 done()
             },
@@ -551,24 +770,42 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 if (linkage) (1 - spring(s, .90f, .30f)).coerceIn(0f, 1f)
                 else 1 - sine((s - .035f) / .19f)
             if (snapshotAlpha == 0f || end) snapshot = null
-            val p = if (end) 1f else spring(s, z, r)
-            val size = if (end) 1f else spring(s, sizeZ, sizeR)
+            val size = if (end) 1f else move?.scale(s) ?: spring(s, sizeZ, sizeR)
+            if (move != null) {
+                val dimDuration = if (move == FlymeMove.CLOSE) .13f else .2f
+                flymeDim = mix(initialDim, if (show) 1f else 0f, if (end) 1f else (s / dimDuration).coerceAtMost(1f))
+                move.bounds(box, start, to, s, size, end)
+                if (move == FlymeMove.FULLSCREEN) flymeShadow = 1f - size
+            } else {
+                box.interpolate(start, to, if (end) 1f else spring(s, z, r), size)
+            }
+            if (slideOut) handleAlpha = handleFade.getInterpolation((s / .2f).coerceAtMost(1f))
+            if (slideIn) handleAlpha = 1 - handleFade.getInterpolation((s / .05f).coerceAtMost(1f))
             fullFrame = initialFull * (1 - size)
-            box.interpolate(start, to, p, size)
             cover =
                 mix(
                     initialCover,
                     if (pinning) 1f else 0f,
-                    if (end) 1f else spring(if (launch) max(0f, s - .075f) else s, .95f, .30f),
+                    if (move != null) size.coerceIn(0f, 1f) else if (end) 1f else spring(if (launch) max(0f, s - .075f) else s, .95f, .30f),
                 )
-            border = mix(initialBorder, if (small) 1f else 0f, size)
+            border = mix(initialBorder, if (small && !host.config.flyme) 1f else 0f, size)
             radius =
-                if (notification) mix(initialRadius, dp(18).toFloat(), size)
-                else if (launch) dp(18) * min(box.width() / to.width(), box.height() / to.height())
+                if (host.config.flyme) {
+                    val destinationRadius = when {
+                        move == FlymeMove.FULLSCREEN -> 0f
+                        mode == Mode.PINNED -> dp(9).toFloat()
+                        else -> flymeRadius(to)
+                    }
+                    val progress = move?.radiusProgress(s, size) ?: size
+                    (if (slideOut || slideIn) destinationRadius else mix(initialRadius, destinationRadius, progress))
+                        .coerceIn(0f, min(box.width(), box.height()) / 2)
+                }
+                else if (notification) mix(initialRadius, dp(18).toFloat(), size)
+                else if (launch) dp(if (host.config.flyme) 20 else 18) * min(box.width() / to.width(), box.height() / to.height())
                 else
                     mix(
                         initialRadius,
-                        if (exiting) 0f else dp(if (small) 12 else 18).toFloat(),
+                        if (exiting) 0f else dp(if (host.config.flyme) 20 else if (small) 12 else 18).toFloat(),
                         size,
                     )
             barFraction = mix(initialBar, if (landscape) .21f else .32f, size)
@@ -579,10 +816,19 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     if (end) 1f
                     else ((s - if (show && beginAlpha < 1) .10f else 0f) / .15f).coerceIn(0f, 1f),
                 )
+            if (flymeExitBar != null) {
+                flymeBarScale = .9f + .1f * (1 - s / .22f).coerceAtLeast(0f).pow(5)
+                decorAlpha = initialDecor * (1 - s / .15f).coerceAtLeast(0f).pow(3)
+                if (end) flymeExitBar = null
+            }
             alpha =
                 when {
                     notification -> sine((s - .035f) / .14f)
+                    move == FlymeMove.OPEN -> mix(beginAlpha, 1f, FlymeMove.opacity(s, true))
+                    move == FlymeMove.CLOSE -> beginAlpha * (1 - FlymeMove.opacity(s, false))
+                    move == FlymeMove.DISMISS_PIN -> beginAlpha
                     fade -> beginAlpha * (1 - sine(s / .30f))
+                    slideOut || slideIn -> 1f
                     pinning -> 1 - cover
                     else -> mix(beginAlpha, 1f, sine(s / .15f))
                 }
@@ -607,7 +853,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             if (!overview) order(true)
         }
         if (!overview) releaseFocus()
-        animate(miniBox(right, top), if (overview) 468 else 510, .95f, .40f)
+        val target = miniBox(right, top)
+        if (host.config.flyme) rememberPin(target)
+        animate(target, if (overview) 468 else 510, .95f, .40f, toMini = true)
     }
 
     fun releaseFocus() {
@@ -621,12 +869,20 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (next != null) atm.call("setFocusedTask", next.taskId)
     }
 
-    fun restore(previous: Boolean = false) {
+    fun restore(previous: Boolean = false, wheelRight: Boolean? = null) {
         if (mode == Mode.MINI && host.recents.leaveOverview(id)) return
         changed = SystemClock.uptimeMillis()
         val oldMode = mode
         mode = if (previous) from else Mode.NORMAL
-        if (oldMode == Mode.MINI && mode == Mode.NORMAL) {
+        if (host.config.flyme) {
+            if (wheelRight != null) {
+                flymeWideRight = wheelRight
+                normal.set(taskGeometry(landscape).visible)
+                syncBounds()
+            }
+            configure()
+        }
+        if (oldMode == Mode.MINI && mode == Mode.NORMAL && !host.config.flyme) {
             normal.offsetTo(
                 if (right) box.right - normal.width() else box.left,
                 box.centerY() - normal.height() / 2,
@@ -643,7 +899,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             atm.call("setFocusedTask", id)
             tip()
         }
-        animate(destination(), if (previous) 540 else 390, .95f, if (previous) .4f else .3f)
+        val target = if (host.config.flyme && oldMode == Mode.PINNED && mode == Mode.MINI) {
+            val height = miniBox(right, box.top).height()
+            miniBox(right, box.centerY() - height / 2)
+        } else destination()
+        if (host.config.flyme && mode == Mode.MINI) rememberPin(target)
+        animate(target, if (previous) 540 else 390, .95f, if (previous) .4f else .3f, fromHandle = oldMode == Mode.PINNED, leavingMini = oldMode == Mode.MINI && mode == Mode.NORMAL)
     }
 
     fun pin(onRight: Boolean, center: Float) {
@@ -651,7 +912,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         right = onRight
         val target = bubbleBox(right, center)
         val edge = host.sidebar.handleRect
-        if (host.dockRight == right && RectF.intersects(target, edge)) {
+        if (!host.config.flyme && host.dockRight == right && RectF.intersects(target, edge)) {
             val top =
                 if (edge.bottom + dp(70) < host.safe.bottom) edge.bottom + dp(6)
                 else edge.top - dp(70)
@@ -661,10 +922,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             host.tasks.values.filter { it !== this && it.mode == Mode.PINNED && it.right == right }
         for (i in 1..others.size) {
             if (others.none { RectF.intersects(it.box, target) }) break
-            target.offset(0f, dp(70).toFloat())
+            target.offset(0f, target.height() + dp(6))
             if (target.bottom > host.safe.bottom)
                 target.offsetTo(target.left, host.safe.top.toFloat())
         }
+        if (host.config.flyme) handleAnchor = target.centerY() / host.screen.height()
         if (mode == Mode.PINNED) {
             animate(target, 520, .78f, .6f, 1f, .35f, pinning = true)
             return
@@ -673,6 +935,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         changed = SystemClock.uptimeMillis()
         change(token) { focus(false) }
         animate(target, if (from == Mode.MINI) 710 else 835, .78f, .60f, 1f, .35f, pinning = true) {
+            box.set(target)
             mode = Mode.PINNED
             alpha = 1f
             render()
@@ -718,22 +981,28 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun closeFromShell(done: () -> Unit) {
         exiting = true
-        val end = RectF(box).apply { inset(width() * .2f, height() * .2f) }
+        removing = true
+        val end = RectF(box).apply { if (!host.config.flyme) inset(width() * .2f, height() * .2f) }
         animate(end, 300, .95f, .34f, fade = true, transitionFinish = done)
     }
 
     fun exit(close: Boolean, animated: Boolean = true, end: RectF? = null, split: Int? = null) {
         if (exiting) return
-        if (close && visible && !temporary) host.recents.background(this)
+        val removeTask = close && host.config.flyme && host.config.flymeRemoveOnClose
+        if (close && visible && !temporary && !removeTask) host.recents.background(this)
         exiting = true
         val target =
             end
-                ?: if (close) RectF(box).apply { inset(width() * .2f, height() * .2f) }
+                ?: if (close) RectF(box).apply { if (!host.config.flyme) inset(width() * .2f, height() * .2f) }
                 else RectF(host.screen)
         val finish = finish@{
-            if (temporary && close) {
-                // Leave the leash hidden until Shell reports the removal. Resetting
-                // it to full opacity here exposes the relay for one more frame.
+            if ((temporary && close) || removeTask) {
+                // WM may retain the exiting surface for a second CLOSE transition.
+                // Never restore its fullscreen transform in onTaskVanished.
+                removing = true
+                if (leash.isValid) SurfaceControl.Transaction().use {
+                    it.setVisibility(leash, false).setAlpha(leash, 0f).apply()
+                }
                 change(token) { remove() }
                 return@finish
             }
@@ -764,7 +1033,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     done = finish,
                 )
             else -> {
-                val old = if (visible) taskSnapshot(id) else null
+                // Flyme fullscreen transitions follow the live leash. Taking a
+                // synchronous screenshot on release stalls the first frame and
+                // crossfading the old layout over the new one doubles the text.
+                val old = if (visible && !host.config.flyme) taskSnapshot(id) else null
                 expanding = true
                 target.round(logical)
                 change(token) {
@@ -786,6 +1058,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     private fun clearHint() {
+        if (rateRequested && leash.isValid) {
+            SurfaceControl.Transaction().use { it.clearFrameRate(leash).apply() }
+            rateRequested = false
+        }
         caption.release()
         host.main.removeCallbacks(showTranslucentSheet)
         host.main.removeCallbacks(showTip)
@@ -811,9 +1087,14 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         return Bundle().apply {
             putParcelable("info", info)
             putParcelable("leash", leash)
+            putInt("flymeGeometryVersion", 4)
+            putFloat("miniAnchor", miniAnchor)
+            putFloat("handleAnchor", handleAnchor)
+            putBoolean("flymePinLarge", flymePinLarge)
             putString("mode", mode.name)
             putString("from", from.name)
             putBoolean("right", right)
+            putBoolean("flymeWideRight", flymeWideRight)
             putInt("direction", lastDirection ?: 0)
             putParcelable("box", box)
             putParcelable("normal", normal)
@@ -829,7 +1110,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         host.transforms.remove(id)
         host.tasks.remove(id)
         host.recents.sync()
-        if (leash.isValid && !(temporary && exiting && !expanding))
+        if (leash.isValid && !removing && !(temporary && exiting && !expanding))
             SurfaceControl.Transaction().use {
                 it.setLayer(leash, 0)
                     .setScale(leash, 1f, 1f)
@@ -846,8 +1127,15 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 }
 
-fun Windows.miniScaleFor(logical: Rect) =
-    minOf(.25f, safe.width() * .46f / logical.width(), safe.height() * .55f / logical.height())
+internal data class FlymePinPosition(val right: Boolean, val ratio: Float)
+
+fun Windows.miniScaleFor(logical: Rect): Float {
+    if (config.flyme) {
+        val fraction = if (logical.width() > logical.height()) .5f else .28f
+        return minOf(screen.width(), screen.height()) * fraction / logical.width()
+    }
+    return minOf(.25f, safe.width() * .46f / logical.width(), safe.height() * .55f / logical.height())
+}
 
 fun Windows.miniDestination(
     logical: Rect,
@@ -856,25 +1144,48 @@ fun Windows.miniDestination(
     task: FloatingTask? = null,
 ): RectF {
     val a = safe
-    val s = miniScaleFor(logical)
+    val s = if (config.flyme && task?.flymePinLarge == true) {
+        if (logical.width() > logical.height())
+            (min(screen.width(), screen.height()) - dp(24)).toFloat() / logical.width()
+        else min(screen.width(), screen.height()) * .37f / logical.width()
+    } else miniScaleFor(logical)
     val w = logical.width() * s
     val h = logical.height() * s
-    val x = if (onRight) a.right - dp(6) - w else a.left + dp(6).toFloat()
-    val maxTop =
-        max(
-            a.top.toFloat(),
-            min(a.bottom, if (ime > 0) ime else a.bottom) - dp(10) - h,
-        )
-    var y = top.coerceIn(a.top.toFloat(), maxTop)
-    val occupied =
-        tasks.values.filter { it !== task && it.mode == Mode.MINI && it.right == onRight }
-    for (other in
-        occupied
-            .map { it.settleTarget.takeUnless { r -> r.isEmpty } ?: it.box }
-            .sortedBy { it.top }) {
-        if (y < other.bottom && y + h > other.top) y = other.bottom + dp(17)
+    val margin = dp(if (config.flyme && wideScreen) 36 else if (config.flyme) 12 else 6)
+    val x = if (config.flyme) {
+        if (onRight) screen.width() - margin - w else margin.toFloat()
+    } else if (onRight) a.right - dp(6) - w else a.left + dp(6).toFloat()
+    val minTop = if (config.flyme) max(a.top.toFloat(), density * if (wideScreen) 16f else 42.67f) else a.top.toFloat()
+    val bottom = if (config.flyme) screen.height() - dp(if (wideScreen) 16 else 110) else a.bottom - dp(10)
+    val maxTop = max(minTop, (if (ime > 0) min(bottom, ime - dp(10)) else bottom) - h)
+    val requested = top.coerceIn(minTop, maxTop)
+    var y = requested
+    val occupied = tasks.values
+        .filter { it !== task && it.mode == Mode.MINI && (config.flyme || it.right == onRight) }
+        .map { it.settleTarget.takeUnless { r -> r.isEmpty } ?: it.box }
+        .sortedBy { it.top }
+    val gap = dp(17)
+    if (config.flyme) {
+        // Two portrait mini windows can be taller than a landscape display.
+        // Prefer the requested edge, then the opposite edge for this rotation only.
+        fun slot(left: Float): RectF? {
+            val neighbours = occupied.filter { it.left < left + w && it.right > left }
+            val candidates = mutableListOf(requested)
+            for (frame in neighbours) {
+                candidates += frame.bottom + gap
+                candidates += frame.top - gap - h
+            }
+            val free = candidates.filter { y0 ->
+                y0 in minTop..maxTop && neighbours.none { y0 < it.bottom && y0 + h > it.top }
+            }.minByOrNull { abs(it - requested) } ?: return null
+            return RectF(left, free, left + w, free + h)
+        }
+        return slot(x) ?: slot(screen.width() - x - w) ?: RectF(x, requested, x + w, requested + h)
     }
-    if (y > maxTop) y = top.coerceIn(a.top.toFloat(), maxTop)
+    for (other in occupied) {
+        if (y < other.bottom && y + h > other.top) y = other.bottom + gap
+    }
+    if (y > maxTop) y = requested
     val edge = sidebar.handleRect
     if (onRight == dockRight && y < edge.bottom && y + h > edge.top) {
         y =

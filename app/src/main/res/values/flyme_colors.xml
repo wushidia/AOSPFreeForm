@@ -1,0 +1,14 @@
+<resources>
+  <color name="fd_sys_color_on_surface_default">#ff000000</color>
+  <color name="fd_sys_color_on_surface_variant_default">#993c3c43</color>
+  <color name="fd_sys_color_primary_blue">#ff206cff</color>
+  <color name="fd_sys_color_primary_container_blue">#ffe1ecfe</color>
+  <color name="fd_sys_color_surface_bright_default">#ffffffff</color>
+  <color name="fd_sys_color_surface_container_highest_default">#664d4d4d</color>
+  <color name="fd_sys_color_surface_container_lowest_default">#ffffffff</color>
+  <color name="fd_sys_color_surface_default">#fff5f5f5</color>
+  <color name="fd_sys_color_outline_default">#ffd9d9d9</color>
+  <color name="fd_sys_color_surface_container_low_default">#1a8f8f9a</color>
+  <color name="fd_sys_color_on_primary_selected_blue">#0d1368fb</color>
+  <color name="fd_sys_color_state_pressed_default">#1a767680</color>
+</resources>

@@ -17,6 +17,7 @@ data class Launch(
     val icon: Boolean = true,
     val origin: Origin? = null,
     val frame: Bitmap? = null,
+    val wheelRight: Boolean? = null,
     val notification: Boolean = false,
     val notificationIcon: android.graphics.drawable.Drawable? = null,
 )
@@ -62,6 +63,17 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     val transforms = ConcurrentHashMap<Int, Transform>()
     val notifications = Notifications(this)
     val sidebar = Sidebar(this)
+    var catalog = LauncherCatalog(this)
+        private set
+    private val launcherChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // In-flight icon decodes finish in the old catalog, not the new cache.
+            catalog = LauncherCatalog(this@Windows)
+            catalog.load { }
+        }
+    }
+    val wheel = FlymeWheel(this)
+    internal var flymePinPosition: FlymePinPosition? = null
     val split = Split(this, loader)
     val recents = RecentsBridge(this)
     private val sources = ConcurrentHashMap<String, Launch>()
@@ -85,8 +97,8 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         normals.forEach { it.enterOverview() }
     }
 
-    fun source(key: Any, rect: RectF, drop: PointF? = null, icon: Boolean = false) {
-        val value = Launch(rect, drop, icon)
+    fun source(key: Any, rect: RectF, drop: PointF? = null, icon: Boolean = false, wheelRight: Boolean? = null) {
+        val value = Launch(rect, drop = drop, icon = icon, wheelRight = wheelRight)
         sources[key.toString()] = value
         main.postDelayed({ sources.remove(key.toString(), value) }, 3000)
     }
@@ -215,6 +227,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         config = Config.load(prefs)
         if (
             before.enabled != config.enabled ||
+                before.theme != config.theme ||
                 before.notification != config.notification ||
                 before.headsUp != config.headsUp ||
                 before.ongoingNotifications != config.ongoingNotifications
@@ -225,13 +238,22 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             split.clear()
             tasks.values.toList().forEach { it.exit(false, false) }
         } else if (
-            config.width != before.width ||
+            config.flyme && config.flymeSize != before.flymeSize ||
+                config.width != before.width ||
                 config.height != before.height ||
                 config.density != before.density
         ) {
             tasks.values.forEach { it.reconfigure() }
         }
-        if (before != config) sidebar.refresh()
+        if (before != config) {
+            sidebar.refresh()
+            wheel.hide()
+            if (before.theme != config.theme) {
+                decor.detach()
+                tasks.values.forEach { it.themeChanged() }
+                if (active() && tasks.isNotEmpty()) decor.attach()
+            }
+        }
     }
 
     private val power = app.getSystemService(PowerManager::class.java)
@@ -243,6 +265,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         if (locked || !power.isInteractive) {
             recents.clear()
             sidebar.hide()
+            wheel.hide()
             decor.detach()
         } else {
             sidebar.ensure()
@@ -255,7 +278,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
                     Intent.ACTION_CONFIGURATION_CHANGED -> {
-                        val old = screen
+                        val old = Rect(screen)
                         metrics = wm.currentWindowMetrics
                         val rotated =
                             old.width() != screen.width() || old.height() != screen.height()
@@ -265,12 +288,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                             ime = 0
                         }
                         sidebar.refresh()
+                        wheel.hide()
                         tasks.values.forEach { it.reconfigure(rotated) }
                     }
                     Intent.ACTION_SCREEN_OFF -> syncOverlays(true)
                     Intent.ACTION_USER_PRESENT,
                     Intent.ACTION_SCREEN_ON -> syncOverlays()
-                    Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> sidebar.dismiss()
+                    Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> { sidebar.dismiss(); wheel.hide() }
                 }
             }
         }
@@ -360,6 +384,12 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         prefs.registerOnSharedPreferenceChangeListener(listener)
         app.registerReceiver(external, IntentFilter(OPEN), Context.RECEIVER_EXPORTED)
         app.registerReceiver(packages, IntentFilter(APP_LIST), Context.RECEIVER_EXPORTED)
+        app.registerReceiver(launcherChanges, IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }, Context.RECEIVER_NOT_EXPORTED)
         app.registerReceiver(
             events,
             IntentFilter().apply {
@@ -389,11 +419,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
         app.unregisterReceiver(external)
         app.unregisterReceiver(packages)
+        app.unregisterReceiver(launcherChanges)
         app.unregisterReceiver(events)
         main.removeCallbacksAndMessages(null)
         notifications.detach()
         split.clear()
         sidebar.hide()
+        wheel.hide()
         decor.detach()
         val saved = ArrayList(tasks.values.toList().map { it.save() })
         return saved
@@ -518,12 +550,24 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         tasks.values.forEach { it.render() }
     }
 
+    val flymeCutoutInsets
+        get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+    val flymeNavigationInsets
+        get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
+
     fun initialScale(w: Int, h: Int): Float {
+        if (config.flyme) return flymeGeometry(w > h).scale
         val base = if (w > h && screen.height() > screen.width()) .5899f else .7f
         return min(base, min(safe.width().toFloat() / w, safe.height().toFloat() / h))
     }
 
-    fun launchBounds(landscape: Boolean = false): Rect {
+    fun launchBounds(landscape: Boolean = false, screenRatio: Boolean = false, onRight: Boolean = false): Rect {
+        if (config.flyme) {
+            val g = flymeGeometry(landscape, screenRatio, onRight = onRight)
+            return Rect(g.visible.left.roundToInt(), g.visible.top.roundToInt(),
+                g.visible.left.roundToInt() + g.logical.width(),
+                g.visible.top.roundToInt() + g.logical.height())
+        }
         val short = min(screen.width(), screen.height())
         val frame = launchFrame(screen, config.width, config.height, landscape)
         val w = frame.width()
@@ -531,7 +575,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         val s = initialScale(w, h)
         val area = safe
         val extra = (area.width() - (w * s).roundToInt()).coerceAtLeast(0)
-        val inset = min(dp(if (config.sidebar) 26 else 6), extra / 2)
+        val inset = min(dp(if (config.sidebar && !config.flyme) 26 else 6), extra / 2)
         val x =
             when {
                 !wideScreen -> area.left + extra / 2
@@ -559,25 +603,25 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
     }
 
-    fun launchOptions(orientation: Int? = null): ActivityOptions {
-        return options(contentBounds(launchBounds(requestedDirection(orientation) == 2)))
+    fun launchOptions(orientation: Int? = null, screenRatio: Boolean = false, onRight: Boolean = false): ActivityOptions {
+        return options(contentBounds(launchBounds(requestedDirection(orientation) == 2, screenRatio, onRight)))
     }
 
     fun collapse() {
         app.getSystemService("statusbar")!!.call("collapsePanels")
     }
 
-    fun launch(pkg: String, rect: RectF, drop: PointF? = null) {
+    fun launch(pkg: String, rect: RectF, drop: PointF? = null, wheelRight: Boolean? = null) {
         val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == pkg }
         if (open != null) {
-            open.restore()
+            open.restore(wheelRight = wheelRight)
             return
         }
         val current = foreground()
         if (current != null && current.baseActivity?.packageName == pkg) {
             convert(
                 current,
-                Launch(RectF(screen), drop, false, Origin.FULL, taskSnapshot(current.taskId)),
+                Launch(RectF(screen), drop = drop, icon = false, origin = Origin.FULL, frame = taskSnapshot(current.taskId), wheelRight = wheelRight),
             )
             return
         }
@@ -589,7 +633,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 .firstOrNull { it.activityInfo.exported && it.activityInfo.permission == null }
                 ?.activityInfo ?: return
         val intent = launcher.setClassName(pkg, entry.name)
-        source(pkg, rect, drop, true)
+        val launch = Launch(RectF(rect), drop = drop, icon = true, wheelRight = wheelRight)
+        sources[pkg] = launch
+        main.postDelayed({ sources.remove(pkg, launch) }, 3000)
         // Only the icon-to-window spring should write scale during a sidebar launch.
         app.startActivity(
             intent.addFlags(
@@ -598,7 +644,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             ),
-            launchOptions(entry.screenOrientation).toBundle(),
+            launchOptions(entry.screenOrientation, entry.flymeScreenRatio(), wheelRight == true).toBundle(),
         )
     }
 
@@ -639,9 +685,8 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
 
     fun frameFor(task: RunningTaskInfo): Rect {
-        val orientation =
-            (task.field("topActivityInfo") as? android.content.pm.ActivityInfo)?.screenOrientation
-        return launchBounds(requestedDirection(orientation) == 2)
+        val activity = task.field("topActivityInfo") as? android.content.pm.ActivityInfo
+        return launchBounds(requestedDirection(activity?.screenOrientation) == 2, activity.flymeScreenRatio())
     }
 
     fun shrink() {

@@ -73,6 +73,11 @@ class TaskCaption(private val task: FloatingTask) {
 
     fun focus(value: Boolean) {
         if (focused == value) return
+        if (task.host.config.flyme) {
+            focused = value
+            level = if (value) 1f else 0f
+            return
+        }
         focused = value
         val start = level
         fade.play(200) { s, end ->
@@ -102,6 +107,11 @@ class TaskCaption(private val task: FloatingTask) {
             backdrop?.let { t.reparent(it, parent) }
         }
         backdrop?.let { t.setCrop(it, frame.crop).setAlpha(it, backdropAlpha) }
+        if (task.host.config.flyme) {
+            if (last != null) for (layer in roots) t.setVisibility(layer, false)
+            last = null
+            return
+        }
         if (task.decorAlpha <= 0f || task.expanding || task.mode == Mode.PINNED) {
             if (last != null) for (layer in roots) t.setVisibility(layer, false)
             last = null

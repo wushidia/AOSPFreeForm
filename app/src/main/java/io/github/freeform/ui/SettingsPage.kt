@@ -29,6 +29,57 @@ fun SettingsPage(
         groupedCardItems(
             keyPrefix = "window",
             items = listOf(
+                CardItem("theme") {
+                    GlassDropdownPreference(
+                        title = "小窗主题",
+                        items = listOf("HyperOS", "Flyme"),
+                        selectedIndex = if (config.flyme) 1 else 0,
+                        onSelectedIndexChange = {
+                            edit(config.copy(theme = if (it == 1) "flyme" else "original"))
+                        },
+                        backdrop = LocalPageBackdrop.current,
+                    )
+                },
+                CardItem("flymeCorners") {
+                    if (config.flyme) SwitchPreference(
+                        title = "底角滑动呼出轮盘",
+                        summary = "替换左右底角的语音助手手势，关闭后恢复系统处理",
+                        checked = config.flymeCorners,
+                        onCheckedChange = { edit(config.copy(flymeCorners = it)) },
+                    )
+                },
+                CardItem("flymeWheelHaptics") {
+                    if (config.flyme) SwitchPreference(
+                        title = "轮盘独立振动",
+                        summary = "命中轮盘应用时振动，系统触摸振动关闭时仍生效",
+                        checked = config.flymeWheelHaptics,
+                        onCheckedChange = { edit(config.copy(flymeWheelHaptics = it)) },
+                    )
+                },
+                CardItem("flymeWheelDismissOnRelease") {
+                    if (config.flyme) SwitchPreference(
+                        title = "松手未选择时关闭轮盘",
+                        summary = "开启后，松手时未选中应用或更多应用入口便收起轮盘",
+                        checked = config.flymeWheelDismissOnRelease,
+                        onCheckedChange = { edit(config.copy(flymeWheelDismissOnRelease = it)) },
+                    )
+                },
+                CardItem("flymeFullscreenDirect") {
+                    if (config.flyme) SwitchPreference(
+                        title = "全屏直接呼出轮盘",
+                        summary = "全屏播放等沉浸场景下无需再次滑动确认",
+                        checked = config.flymeFullscreenDirect,
+                        onCheckedChange = { edit(config.copy(flymeFullscreenDirect = it)) },
+                    )
+                },
+                CardItem("flymeRemoveOnClose") {
+                    if (config.flyme) SwitchPreference(
+                        title = "关闭小窗时结束任务",
+                        summary = "关闭后从最近任务移除，不影响应用的其他任务",
+                        checked = config.flymeRemoveOnClose,
+                        onCheckedChange = { edit(config.copy(flymeRemoveOnClose = it)) },
+                    )
+                },
                 CardItem("density") {
                     AdjustPreference("窗内显示大小", config.density, 70..140) {
                         edit(config.copy(density = it))
@@ -41,6 +92,7 @@ fun SettingsPage(
                         onCheckedChange = { edit(config.copy(locked = it)) },
                     )
                 },
+                *if (config.flyme) emptyArray() else arrayOf(
                 CardItem("width") {
                     val ratio = remember(config.locked) { config.width.toFloat() / config.height }
                     AdjustPreference("宽度", config.width, 40..96) { width ->
@@ -73,6 +125,7 @@ fun SettingsPage(
                         }
                     }
                 },
+                ),
             ),
         )
 
@@ -118,6 +171,7 @@ fun SettingsPage(
             ),
         )
 
+        if (!config.flyme) {
         sectionTitle("sidebar", "侧边栏")
         groupedCardItems(
             keyPrefix = "sidebar",
@@ -163,6 +217,8 @@ fun SettingsPage(
                 },
             ),
         )
+
+        }
 
         sectionTitle("tutorial", "使用教程")
         groupedCardItems(

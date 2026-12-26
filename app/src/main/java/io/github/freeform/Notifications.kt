@@ -58,7 +58,7 @@ class Notifications(private val host: Windows) {
     }
 
     private fun headsUp(row: View): StatusBarNotification? {
-        if (!host.config.headsUp || !isBanner(row)) return null
+        if (host.config.flyme || !host.config.headsUp || !isBanner(row)) return null
         val content = row.field("mPrivateLayout") as? View ?: return null
         return notificationOf(content)?.takeIf { eligible(it) != null }
     }
@@ -78,12 +78,12 @@ class Notifications(private val host: Windows) {
             layout.findViewById<View>(containerId) ?: layout.findViewById<View>(legacyId) ?: return
         unbind(button)
         if (button.visibility == View.VISIBLE) return
-        if (!host.config.notification || eligible(notificationOf(content)) == null) return
+        if (host.config.flyme || !host.config.notification || eligible(notificationOf(content)) == null) return
         buttons[button] = container.visibility
         button.setImageDrawable(resources.getDrawable(R.drawable.ic_window, null))
         button.contentDescription = "小窗打开"
         button.setOnClickListener {
-            if (!host.config.notification || !host.active()) return@setOnClickListener
+            if (host.config.flyme || !host.config.notification || !host.active()) return@setOnClickListener
             val sbn = notificationOf(content) ?: return@setOnClickListener
             val intent = eligible(sbn) ?: return@setOnClickListener
             val rect = Rect()
@@ -130,9 +130,9 @@ class Notifications(private val host: Windows) {
     private var source: RectF? = null
     private val timeout = Runnable { finishLaunch() }
 
-    private fun launch(intent: PendingIntent, rect: RectF): Boolean {
+    private fun launchOptions(rect: RectF, explicitLaunch: Boolean = true): android.os.Bundle {
         val opts = host.launchOptions()
-        opts.pendingIntentBackgroundActivityStartMode =
+        if (explicitLaunch) opts.pendingIntentBackgroundActivityStartMode =
             ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
         val token = Binder()
         setCookie.invoke(opts, token)
@@ -140,8 +140,12 @@ class Notifications(private val host: Windows) {
         cookie = token
         host.main.removeCallbacks(timeout)
         host.main.postDelayed(timeout, 2000)
+        return opts.toBundle()
+    }
+
+    private fun launch(intent: PendingIntent, rect: RectF): Boolean {
         return try {
-            intent.send(host.app, 0, null, null, null, null, opts.toBundle())
+            intent.send(host.app, 0, null, null, null, null, launchOptions(rect))
             true
         } catch (_: PendingIntent.CanceledException) {
             finishLaunch()
@@ -187,6 +191,50 @@ class Notifications(private val host: Windows) {
             }
         if (optimized != null) optimized.invoke(manager, key, TAG, false)
         else manager.call("removeNotification", key, true, TAG)
+    }
+
+    private fun flymeClickEnabled(): Boolean {
+        val config = host.config
+        return config.flyme && config.enabled &&
+            (if (host.wideScreen) config.flymeLandscapeNotification else config.flymePortraitNotification) &&
+            host.active()
+    }
+
+    // Let SystemUI validate the row, dismiss the shade and handle auto-cancel.
+    // Modify only the content intent SystemUI actually sends for this click.
+    private fun installFlymeClick(entry: Entry, loader: ClassLoader) {
+        val click = Class.forName("com.android.systemui.statusbar.notification.NotificationClicker", false, loader)
+            .getDeclaredMethod("onClick", View::class.java)
+        val send = PendingIntent::class.java.declaredMethods.first {
+            it.name == "sendAndReturnResult" && it.parameterCount == 7
+        }
+        class Click(val intent: PendingIntent)
+        val pending = java.util.concurrent.atomic.AtomicReference<Click?>()
+        entry.hook(click).intercept { chain ->
+            pending.set(null)
+            val row = chain.getArg(0) as? View
+            if (row != null && rowType.isInstance(row) && flymeClickEnabled()) {
+                val layout = row.field("mPrivateLayout") as? View
+                val intent = layout?.let { eligible(notificationOf(it)) }
+                if (intent != null) {
+                    val current = Click(intent)
+                    pending.set(current)
+                    host.main.postDelayed({ pending.compareAndSet(current, null) }, 1500)
+                }
+            }
+            chain.proceed()
+        }
+        entry.hook(send).intercept { chain ->
+            val current = pending.get()
+            if (current == null || current.intent != chain.thisObject || !pending.compareAndSet(current, null) ||
+                !flymeClickEnabled()) return@intercept chain.proceed()
+            val args = chain.args.toTypedArray()
+            val options = android.os.Bundle()
+            (args[6] as? android.os.Bundle)?.let(options::putAll)
+            options.putAll(launchOptions(RectF(), explicitLaunch = false))
+            args[6] = options
+            chain.proceed(args)
+        }
     }
 
     fun install(entry: Entry, loader: ClassLoader) {
@@ -292,6 +340,9 @@ class Notifications(private val host: Windows) {
                     return@intercept chain.proceed()
                 true
             }
+        runCatching { installFlymeClick(entry, loader) }.onFailure {
+            android.util.Log.w(TAG, "Flyme notification click unavailable", it)
+        }
         host.main.post { refresh() }
     }
 }

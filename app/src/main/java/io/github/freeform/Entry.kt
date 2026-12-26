@@ -214,7 +214,7 @@ class Entry : XposedModule() {
                     val task = item!!.call("getTaskInfo") as? RunningTaskInfo
                     task != null &&
                         item.call("getMode") == 2 &&
-                        task.baseIntent.temporaryWindow &&
+                        (task.baseIntent.temporaryWindow || windows.config.flyme) &&
                         windows.accepts(task)
                 }
                 if (
@@ -647,7 +647,11 @@ class Entry : XposedModule() {
             val display = source.call("getDisplayContent")!!
             val screen = display.call("getBounds") as Rect
             val landscape = requestedDirection(info.screenOrientation) == 2
-            val frame =
+            val frame = if (prefs.getString("theme", "original") == "flyme") {
+                val short = minOf(screen.width(), screen.height())
+                if (landscape) Rect(0, 0, Math.round(short * 1.77778f), short)
+                else Rect(0, 0, short, Math.round(short / .58f))
+            } else
                 launchFrame(
                     screen,
                     prefs.getInt("width", 70),

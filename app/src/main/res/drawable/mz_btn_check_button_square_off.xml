@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:gravity="center" android:height="24.0dip" android:width="24.0dip">
+        <inset android:inset="1.0dip">
+            <shape android:shape="oval">
+                <stroke android:width="2.0dip" android:color="@color/fd_sys_color_outline_default" />
+            </shape>
+        </inset>
+    </item>
+</layer-list>

@@ -36,6 +36,7 @@ class Controls(val host: Windows) : View(host.app) {
         pending = null
     }
     private val menu = CaptionMenu(host, ::changed)
+    private val flyme = FlymeControls(host)
 
     private fun dp(n: Int) = host.dp(n).toFloat()
 
@@ -87,6 +88,9 @@ class Controls(val host: Windows) : View(host.app) {
     fun detach() {
         if (!attached) return
         attached = false
+        host.main.removeCallbacks(releaseIdle)
+        requestedFrameRate = REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+        flyme.cancel()
         viewTreeObserver.call("removeOnComputeInternalInsetsListener", insets)
         host.wm.removeViewImmediate(this)
         velocity?.recycle()
@@ -103,11 +107,13 @@ class Controls(val host: Windows) : View(host.app) {
     }
 
     fun overview() {
+        flyme.cancel()
         menu.clear()
         changed()
     }
 
     fun forget(task: FloatingTask) {
+        flyme.forget(task)
         if (menu.task === task) menu.clear()
         if (pending === task) {
             host.main.removeCallbacks(singleTap)
@@ -124,10 +130,51 @@ class Controls(val host: Windows) : View(host.app) {
         changed()
     }
 
+    // A drag already owns this pointer stream. Relayout for the final hit
+    // region on release, not on every sample of the same drag.
+    fun frameChanged(task: FloatingTask) {
+        if (host.config.flyme && (task.moving || (task.animatingExit && !flyme.hasTargets(task)))) {
+            updateFrameRate()
+            invalidate()
+        } else changed()
+    }
+
+    // Prepare the empty (non-touchable) controls surface while the user
+    // chooses a wheel item, instead of paying for its first layout at launch.
+    private val releaseIdle = Runnable {
+        if (host.tasks.isEmpty() && !host.split.drawing && flyme.pickerDim == 0f) detach()
+    }
+
+    fun prepareLaunch() {
+        if (attached || !host.active()) return
+        attach()
+        host.main.postDelayed(releaseIdle, 1500)
+    }
+
+    fun pickerDim(fraction: Float) {
+        if (fraction > 0f) attach()
+        flyme.pickerDim = fraction
+        invalidate()
+    }
+
+    private fun updateFrameRate() {
+        val rate = if (host.config.flyme && host.tasks.values.any { it.animatingFrame })
+            FLYME_ANIMATION_RATE else REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+        if (requestedFrameRate != rate) requestedFrameRate = rate
+    }
+
     fun changed() {
         if (!attached) return
         region.setEmpty()
         targets.clear()
+        if (host.config.flyme) {
+            updateFrameRate()
+            flyme.regions(region)
+            menu.regions(region)
+            requestLayout()
+            invalidate()
+            return
+        }
         val occupied = Region()
         for (t in host.tasks.values.toList().asReversed()) {
             if (t.exiting || !t.visible && t.mode != Mode.PINNED) continue
@@ -201,6 +248,12 @@ class Controls(val host: Windows) : View(host.app) {
     }
 
     override fun onDraw(c: Canvas) {
+        if (host.config.flyme) {
+            flyme.draw(c)
+            menu.draw(c)
+            host.notifications.draw(c)
+            return
+        }
         if (highlight > 0f) {
             c.save()
             for (task in host.tasks.values) {
@@ -265,6 +318,14 @@ class Controls(val host: Windows) : View(host.app) {
                     ink,
                     host,
                 )
+            } else if (t.cover > .01f && host.config.flyme) {
+                ink.color = 0xa6333333.toInt()
+                ink.alpha = (t.cover * 166).roundToInt()
+                c.drawRoundRect(b, dp(9), dp(9), ink)
+                ink.color = Color.WHITE
+                ink.alpha = (t.cover * 180).roundToInt()
+                c.drawRoundRect(b.centerX() - dp(1), b.centerY() - dp(13),
+                    b.centerX() + dp(1), b.centerY() + dp(13), dp(1), dp(1), ink)
             } else if (t.cover > .01f) {
                 ink.color = Color.WHITE
                 ink.alpha = (t.cover * 190).roundToInt()
@@ -278,7 +339,7 @@ class Controls(val host: Windows) : View(host.app) {
                     it.draw(c)
                 }
             }
-            if (t.decorAlpha > 0 && t.corner > 0) {
+            if (!host.config.flyme && t.decorAlpha > 0 && t.corner > 0) {
                 ink.color = Color.WHITE
                 ink.alpha = (255 * t.corner * t.decorAlpha).roundToInt()
                 ink.style = Paint.Style.STROKE
@@ -372,6 +433,11 @@ class Controls(val host: Windows) : View(host.app) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (host.config.flyme) {
+            if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) { menu.close(); return true }
+            if (e.actionMasked == MotionEvent.ACTION_DOWN && menu.touch(e.x, e.y)) return true
+            return flyme.touch(e)
+        }
         if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
             menu.close()
             return true
@@ -475,6 +541,8 @@ class Controls(val host: Windows) : View(host.app) {
                             "bottom ${t.id} dy=$dy vy=$vy scale=${goal.width()/t.logical.width()}",
                         )
                         when {
+                            host.config.flyme && dy < -dp(24) ->
+                                t.mini(goal.centerX() > width / 2, host.safe.top.toFloat())
                             t.temporary && dy < -80 -> t.fling(start)
                             dy < 0 && abs(vy) < 1000 && miniCandidate ->
                                 t.mini(goal.centerX() > width / 2, goal.top)
@@ -503,6 +571,8 @@ class Controls(val host: Windows) : View(host.app) {
                         }
                     Hit.MINI ->
                         when {
+                            host.config.flyme && e.y > height - dp(80) ->
+                                t.exit(true, end = RectF(goal).apply { offsetTo(left, host.screen.height().toFloat()) })
                             py < 100 && vy < -1500 ->
                                 t.exit(
                                     true,

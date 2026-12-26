@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CheckedTextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/text1"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="60dp"
+    android:paddingStart="21dp"
+    android:paddingEnd="21dp"
+    android:gravity="start|center_vertical"
+    android:ellipsize="end"
+    android:textSize="17sp"
+    android:textColor="@color/mz_dialog_checked_text"
+    android:background="@drawable/mz_alert_dialog_listview_item_bg_radius"
+    android:checkMark="@drawable/mz_btn_check_single_color_blue" />

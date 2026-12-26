@@ -1,3 +1,4 @@
 app/src/main/res/drawable-night-xxhdpi/*.png filter=lfs diff=lfs merge=lfs -text
 app/src/main/res/drawable-xxhdpi/*.png filter=lfs diff=lfs merge=lfs -text
 gradle/wrapper/gradle-wrapper.jar filter=lfs diff=lfs merge=lfs -text
+app/src/main/res/drawable/app_launcher_item_*_icon.png filter=lfs diff=lfs merge=lfs -text
