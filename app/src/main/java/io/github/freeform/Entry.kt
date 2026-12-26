@@ -474,6 +474,21 @@ class Entry : XposedModule() {
         // Display.getRealMetrics reads maxBounds. Fullscreen children of floating
         // tasks must see their own viewport when sizing controls from that API.
         val activity = loader.loadClass("com.android.server.wm.ActivityRecord")
+        // Camera compat compares the old activity mode with the new parent mode.
+        // A fullscreen child in a freeform task would report a change on every
+        // recomputation, including the one requested by camera compat itself.
+        activity.declaredMethods.firstOrNull {
+            it.name == "notifyCameraCompatPolicyConfigurationChangedIfNeeded" && it.parameterCount == 4
+        }?.let { notify ->
+            hook(notify).intercept { chain ->
+                val parentMode = chain.getArg(3)
+                if ((parentMode == FREEFORM || parentMode == 6) && prefs.getBoolean("enabled", true)) {
+                    val args = chain.args.toTypedArray()
+                    args[3] = chain.thisObject!!.call("getWindowingMode")
+                    chain.proceed(args)
+                } else chain.proceed()
+            }
+        }
         hook(activity.getDeclaredMethod("resolveOverrideConfiguration", Configuration::class.java))
             .intercept { chain ->
                 val result = chain.proceed()

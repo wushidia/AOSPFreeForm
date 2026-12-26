@@ -1,18 +1,36 @@
 package io.github.freeform
 
-import android.content.pm.LauncherApps
+import android.content.Intent
 import android.graphics.RectF
-import android.os.Process
+import android.net.Uri
 
-internal data class FlymeAction(val pkg: String, val title: String, val shortcut: String, val icon: Int) {
+internal data class FlymeAction(
+    val pkg: String,
+    val title: String,
+    val shortcut: String,
+    val icon: Int,
+    val intent: () -> Intent,
+) {
+    // Keep existing wheel preferences even when the app stops publishing a shortcut.
     val key = "$pkg:$shortcut"
 }
 
+private fun wechat(title: String, type: String, icon: Int) =
+    FlymeAction("com.tencent.mm", title, type, icon) {
+        Intent("com.tencent.mm.ui.ShortCutDispatchAction")
+            .putExtra("LauncherUI.Shortcut.LaunchType", type)
+    }
+
+private fun alipay(title: String, shortcut: String, appId: String, icon: Int) =
+    FlymeAction("com.eg.android.AlipayGphone", title, shortcut, icon) {
+        Intent(Intent.ACTION_VIEW, Uri.parse("alipays://platformapi/startapp?appId=$appId"))
+    }
+
 internal val flymeActions = listOf(
-    FlymeAction("com.tencent.mm", "微信扫一扫", "launch_type_scan_qrcode", R.drawable.wechat_scan),
-    FlymeAction("com.tencent.mm", "微信收付款", "launch_type_offline_wallet", R.drawable.wechat_money),
-    FlymeAction("com.eg.android.AlipayGphone", "支付宝扫一扫", "1001", R.drawable.alipay_scan),
-    FlymeAction("com.eg.android.AlipayGphone", "支付宝收付款", "1002", R.drawable.alipay_pay),
+    wechat("微信扫一扫", "launch_type_scan_qrcode", R.drawable.wechat_scan),
+    wechat("微信收付款", "launch_type_offline_wallet", R.drawable.wechat_money),
+    alipay("支付宝扫一扫", "1001", "10000007", R.drawable.alipay_scan),
+    alipay("支付宝收付款", "1002", "20000056", R.drawable.alipay_pay),
 ).associateBy { it.key }
 
 internal fun Windows.launchFlymeItem(key: String, origin: RectF, wheelRight: Boolean) {
@@ -21,8 +39,9 @@ internal fun Windows.launchFlymeItem(key: String, origin: RectF, wheelRight: Boo
         launch(key, origin, wheelRight = wheelRight)
         return
     }
-    source(action.pkg, origin, wheelRight = wheelRight)
-    app.getSystemService(LauncherApps::class.java).startShortcut(
-        action.pkg, action.shortcut, null, launchOptions(onRight = wheelRight).toBundle(), Process.myUserHandle(),
-    )
+    val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == action.pkg }
+    if (open == null) source(action.pkg, origin, wheelRight = wheelRight)
+    else open.restore(wheelRight = wheelRight)
+    val intent = action.intent().setPackage(action.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    app.startActivity(intent, launchOptions(onRight = wheelRight).toBundle())
 }

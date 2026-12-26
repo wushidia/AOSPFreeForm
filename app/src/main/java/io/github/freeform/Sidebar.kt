@@ -673,7 +673,7 @@ class Sidebar(private val host: Windows) {
             if (iconCache.get(pkg) != null || !loading.add(pkg)) continue
             val size = dp(47)
             ForkJoinPool.commonPool().execute {
-                val drawable = app.info.loadIcon(pm)
+                val drawable = app.info.loadIcon(pm).launcherIcon()
                 val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                 drawable.setBounds(0, 0, size, size)
                 drawable.draw(Canvas(bitmap))

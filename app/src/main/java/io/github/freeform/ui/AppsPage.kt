@@ -46,6 +46,7 @@ import androidx.core.graphics.drawable.toBitmap
 import io.github.freeform.APP_LIST
 import io.github.freeform.Config
 import io.github.freeform.SYSTEM_UI
+import io.github.freeform.launcherIcon
 import java.text.Collator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -378,7 +379,7 @@ private fun AppIcon(pkg: String) {
     val context = LocalContext.current
     val icon by produceState<ImageBitmap?>(null, pkg) {
         value = withContext(Dispatchers.IO) {
-            context.packageManager.getApplicationIcon(pkg).toBitmap(112, 112).asImageBitmap()
+            context.packageManager.getApplicationIcon(pkg).launcherIcon().toBitmap(112, 112).asImageBitmap()
         }
     }
     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {

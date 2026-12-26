@@ -15,6 +15,7 @@ import androidx.core.graphics.drawable.toBitmap
 import io.github.freeform.FlymeAction
 import io.github.freeform.flymeActions
 import io.github.freeform.flymeAlphabet
+import io.github.freeform.launcherIcon
 import java.text.Collator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,7 +51,7 @@ internal class FlymeMenu(private val context: Context) {
     }
 
     suspend fun icon(app: MenuEntry): ImageBitmap = withContext(decoder) {
-        icons.get(app.pkg) ?: (app.action?.let { context.getDrawable(it.icon)!! } ?: app.info.loadIcon(pm))
+        icons.get(app.pkg) ?: (app.action?.let { context.getDrawable(it.icon)!! } ?: app.info.loadIcon(pm).launcherIcon())
             .toBitmap(144, 144).asImageBitmap().also { icons.put(app.pkg, it) }
     }
 }

@@ -2,9 +2,26 @@ package io.github.freeform
 
 import android.graphics.*
 import android.graphics.drawable.Drawable
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.VibratorManager
 import android.view.*
 import android.view.animation.PathInterpolator
 import kotlin.math.*
+
+private val wheelTick = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+private val bypass = VibrationAttributes::class.java
+    .getField("FLAG_BYPASS_USER_VIBRATION_INTENSITY_OFF").getInt(null)
+private val wheelTouch = VibrationAttributes.Builder()
+    .setUsage(VibrationAttributes.USAGE_TOUCH)
+    .setFlags(bypass, bypass)
+    .build()
+
+internal fun Windows.flymeTick() {
+    if (config.flymeWheelHaptics) {
+        app.getSystemService(VibratorManager::class.java).defaultVibrator.vibrate(wheelTick, wheelTouch)
+    }
+}
 
 class FlymeWheel(private val host: Windows) {
     private companion object {
@@ -127,7 +144,7 @@ class FlymeWheel(private val host: Windows) {
                 if (action != null) items += Item(key, resources.getDrawable(action.icon, null), action.title)
                 else {
                     val info = available.getValue(key)
-                    items += Item(key, info.loadIcon(pm), info.loadLabel(pm).toString())
+                    items += Item(key, info.loadIcon(pm).launcherIcon(), info.loadLabel(pm).toString())
                 }
             }
         items.add(min(OUTER_APPS, items.size), Item(null, resources.getDrawable(R.drawable.icon_gesture_more_app, null), "更多应用"))
@@ -223,14 +240,7 @@ class FlymeWheel(private val host: Windows) {
             ring.start + slot else -1
         if (index == selected) return
         selected = index
-        if (index >= 0 && host.config.flymeWheelHaptics) {
-            val vibrator = host.app.getSystemService(android.os.VibratorManager::class.java)?.defaultVibrator
-            val bypass = android.os.VibrationAttributes::class.java
-                .getField("FLAG_BYPASS_USER_VIBRATION_INTENSITY_OFF").getInt(null)
-            vibrator?.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK),
-                android.os.VibrationAttributes.Builder().setUsage(android.os.VibrationAttributes.USAGE_TOUCH)
-                    .setFlags(bypass, bypass).build())
-        }
+        if (index >= 0) host.flymeTick()
         view.invalidate()
     }
 

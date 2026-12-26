@@ -14,7 +14,6 @@ class FlymeAppPicker(private val host: Windows) {
     private var editing = false
     private var functions = false
     private var recentCleared = false
-    private var dragPackage: String? = null
     private var rebuild: (() -> Unit)? = null
     private val motion = Motion()
     private val releasePanel = Runnable { hide() }
@@ -111,74 +110,61 @@ class FlymeAppPicker(private val host: Windows) {
             }, LinearLayout.LayoutParams(dp(38), dp(28)))
             content.addView(row)
             headings[title] = row
-            for (batch in packages.chunked(4)) {
-                val cells = LinearLayout(ctx)
-                for (pkg in batch) {
-                    val action = actions[pkg]
-                    val item = available.getValue(action?.pkg ?: pkg)
-                    val titleText = action?.title ?: item.label
-                    val cell = LinearLayout(ctx).apply {
-                        orientation = LinearLayout.VERTICAL
-                        gravity = Gravity.CENTER
-                        setPadding(dp(2), dp(8), dp(2), dp(8))
-                        contentDescription = titleText
-                    }
-                    val iconBox = FrameLayout(ctx)
-                    val icon = ImageView(ctx)
-                    iconBox.addView(icon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
-                    if (action != null) icon.setImageDrawable(resources.getDrawable(action.icon, null))
-                    else catalog.icon(item) { bitmap -> if (root === panel) icon.setImageBitmap(bitmap) }
-                    val badge = ImageView(ctx).apply {
-                        visibility = if (editing) View.VISIBLE else View.GONE
-                        val id = if (pkg in host.config.flymeApps) R.drawable.app_launcher_item_remove_icon else R.drawable.app_launcher_item_add_icon
-                        setImageDrawable(resources.getDrawable(id, null))
-                    }
-                    badges += badge
-                    iconBox.addView(badge, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.RIGHT))
-                    cell.addView(iconBox, dp(66), dp(60))
-                    cell.addView(label(titleText, 11f).apply {
-                        gravity = Gravity.CENTER
-                        maxLines = 1
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                    }, LinearLayout.LayoutParams(-1, dp(27)))
-                    cell.setOnClickListener {
-                        if (editing) {
-                            val draft = host.config.flymeApps.toMutableList()
-                            if (!draft.remove(pkg)) draft.add(pkg)
-                            save(draft)
-                            rebuild?.invoke()
-                        } else launch(pkg, cell)
-                    }
-                    cell.setOnLongClickListener {
-                        if (!editing || pkg !in host.config.flymeApps) false else {
-                            dragPackage = pkg
-                            cell.startDragAndDrop(android.content.ClipData.newPlainText("application", pkg),
-                                View.DragShadowBuilder(cell), null, 0)
-                        }
-                    }
-                    cell.setOnDragListener { _, event ->
-                        when (event.action) {
-                            DragEvent.ACTION_DRAG_STARTED -> editing && pkg in host.config.flymeApps
-                            DragEvent.ACTION_DROP -> {
-                                val from = dragPackage
-                                val draft = host.config.flymeApps.toMutableList()
-                                if (from != null && from != pkg && from in draft && pkg in draft) {
-                                    val to = draft.indexOf(pkg)
-                                    draft.remove(from)
-                                    draft.add(to, from)
-                                    save(draft)
-                                    rebuild?.invoke()
-                                }
-                                true
-                            }
-                            DragEvent.ACTION_DRAG_ENDED -> { dragPackage = null; true }
-                            else -> true
-                        }
-                    }
-                    cells.addView(cell, LinearLayout.LayoutParams(0, dp(108), 1f))
+            fun makeCell(pkg: String): View {
+                val action = actions[pkg]
+                val item = available.getValue(action?.pkg ?: pkg)
+                val titleText = action?.title ?: item.label
+                val cell = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(dp(2), dp(8), dp(2), dp(8))
+                    contentDescription = titleText
                 }
-                repeat(4 - batch.size) { cells.addView(View(ctx), LinearLayout.LayoutParams(0, dp(108), 1f)) }
-                content.addView(cells)
+                val iconBox = FrameLayout(ctx)
+                val icon = ImageView(ctx)
+                iconBox.addView(icon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+                if (action != null) icon.setImageDrawable(resources.getDrawable(action.icon, null))
+                else catalog.icon(item) { bitmap -> if (root === panel) icon.setImageBitmap(bitmap) }
+                val badge = ImageView(ctx).apply {
+                    visibility = if (editing) View.VISIBLE else View.GONE
+                    val id = if (pkg in host.config.flymeApps) R.drawable.app_launcher_item_remove_icon else R.drawable.app_launcher_item_add_icon
+                    setImageDrawable(resources.getDrawable(id, null))
+                }
+                badges += badge
+                iconBox.addView(badge, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.RIGHT))
+                cell.addView(iconBox, dp(66), dp(60))
+                cell.addView(label(titleText, 11f).apply {
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(-1, dp(27)))
+                cell.setOnClickListener {
+                    if (editing) {
+                        val draft = host.config.flymeApps.toMutableList()
+                        if (!draft.remove(pkg)) draft.add(pkg)
+                        save(draft)
+                        rebuild?.invoke()
+                    } else launch(pkg, cell)
+                }
+                return cell
+            }
+            if (title == "已添加") {
+                val grid = FlymeSortGrid(ctx, dp(108), { editing }) { from, to ->
+                    val draft = host.config.flymeApps.toMutableList()
+                    val target = draft.indexOf(to)
+                    draft.remove(from)
+                    draft.add(target, from)
+                    save(draft)
+                }
+                for (pkg in packages) grid.addCell(pkg, makeCell(pkg))
+                content.addView(grid, -1, -2)
+            } else {
+                for (batch in packages.chunked(4)) {
+                    val cells = LinearLayout(ctx)
+                    for (pkg in batch) cells.addView(makeCell(pkg), LinearLayout.LayoutParams(0, dp(108), 1f))
+                    repeat(4 - batch.size) { cells.addView(View(ctx), LinearLayout.LayoutParams(0, dp(108), 1f)) }
+                    content.addView(cells)
+                }
             }
         }
         rebuild = {
@@ -213,6 +199,7 @@ class FlymeAppPicker(private val host: Windows) {
             index.visibility = if (functions) View.INVISIBLE else View.VISIBLE
         }
         index.jump = { letter ->
+            host.flymeTick()
             val heading = headings[if (letter == "★") "已添加" else letter]
             heading?.let { scroll.scrollTo(0, it.top) }
         }
@@ -308,7 +295,6 @@ class FlymeAppPicker(private val host: Windows) {
         motion.stop()
         updateBadges = null
         rebuild = null
-        dragPackage = null
         host.wm.removeViewImmediate(panel)
         host.decor.pickerDim(0f)
         if (host.tasks.isEmpty() && !host.split.drawing) host.decor.detach()

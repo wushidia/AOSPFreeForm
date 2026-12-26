@@ -1,5 +1,6 @@
 package io.github.freeform
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.SharedPreferences
 import android.view.MotionEvent
@@ -58,6 +59,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
     val nav = Type.navigationBars()
     val caption = Type.captionBar()
     val ids = listOf(status, nav, caption).associateWith { source.call("createId", null, 0, it) }
+    val wechatHome = ComponentName("com.tencent.mm", "com.tencent.mm.ui.LauncherUI")
 
     fun floating(target: Any?): Any? {
         val task = target?.call("getTask") ?: return null
@@ -69,7 +71,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         }
     }
 
-    fun localInsets(task: Any, target: Any?, original: Any): Any {
+    fun localInsets(task: Any, target: Any?, original: Any, activity: Any?): Any {
         val out = newState.newInstance()
         copyTypes.invoke(out, original, Type.ime())
         out.call("setDisplayCutout", noCutout)
@@ -99,7 +101,17 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
             out.call("addSource", adjusted)
         }
         if (target?.call("isRequestedVisible", localBarTypes) == false) return out
-        val above = if (flyme) 0 else space * 26 / 42
+        // With a zero top inset LauncherUI still offsets its scrolling header by
+        // the display status bar height. Align the overlaid toolbar with it.
+        val above = when {
+            !flyme -> space * 26 / 42
+            activity?.field("mActivityComponent") == wechatHome -> {
+                val bar = display.field("mDisplayPolicy")!!.field("mStatusBar")
+                val frame = bar?.field("mWindowFrames")?.field("mFrame") as Rect?
+                frame?.height() ?: 0
+            }
+            else -> 0
+        }
         fun add(type: Int, y: Int, bottom: Int) {
             val bar = out.call("getOrCreateSource", ids[type], type)!!
             bar.call("setFrame", bounds.left, y, bounds.right, bottom)
@@ -123,8 +135,9 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         )
         .intercept { chain ->
             val result = chain.proceed()!!
-            val task = floating(chain.getArg(0)) ?: return@intercept result
-            localInsets(task, chain.getArg(0), result)
+            val target = chain.getArg(0)!!
+            val task = floating(target) ?: return@intercept result
+            localInsets(task, target, result, target.field("mActivityRecord"))
         }
     hook(policy.declaredMethods.first { it.name == "getInsetsForWindowMetrics" }).intercept { chain
         ->
@@ -132,7 +145,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         val token = chain.getArg(0)?.call("asActivityRecord")
         val task = floating(token) ?: return@intercept result
         val out = chain.getArg(1)!!
-        out.call("set", localInsets(task, token?.call("findMainWindow"), out))
+        out.call("set", localInsets(task, token?.call("findMainWindow"), out, token))
         result
     }
     // A local visibility change need not move either physical system bar.

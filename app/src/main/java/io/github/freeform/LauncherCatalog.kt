@@ -58,7 +58,7 @@ class LauncherCatalog(private val host: Windows) {
             decoding++
             ForkJoinPool.commonPool().execute {
                 val size = host.dp(47)
-                val drawable = app.info.loadIcon(host.app.packageManager)
+                val drawable = app.info.loadIcon(host.app.packageManager).launcherIcon()
                 val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                 drawable.setBounds(0, 0, size, size)
                 drawable.draw(Canvas(bitmap))
