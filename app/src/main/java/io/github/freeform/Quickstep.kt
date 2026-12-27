@@ -17,6 +17,7 @@ class Quickstep(
     private val loader: ClassLoader,
 ) : RecentsChannel(app) {
     @Volatile private var active = intArrayOf()
+    @Volatile private var deferRecents = false
     private var overview = WeakReference<View>(null)
     val cards = Cards()
     private val gesture = OverviewGesture(this)
@@ -35,6 +36,7 @@ class Quickstep(
     override fun receive(intent: Intent) {
         when (intent.getStringExtra("event")) {
             "covered" -> gesture.covered(intent.getIntExtra("id", -1))
+            "defer-recents" -> deferRecents = intent.getBooleanExtra("defer", false)
             "viewport" -> gesture.viewport = intent.getParcelableExtra("bounds", RectF::class.java)
             "goal" ->
                 gesture.goal(
@@ -70,6 +72,29 @@ class Quickstep(
         val overviewState = state.getField("OVERVIEW").get(null)
         val normalState = state.getField("NORMAL").get(null)
         val consumer = loader.loadClass(prefix + "inputconsumers.OtherActivityInputConsumer")
+        // FlymeLauncher fixFor1184751: wait for swipe slop before starting Recents.
+        // A speculative transition on DOWN would take focus from Mini's bottom editor.
+        // Android 16 overrides this in LauncherActivityInterface, 17 inherits it.
+        val defer = runCatching {
+            loader.loadClass(prefix + "LauncherActivityInterface").getMethod(
+                "deferStartingActivity",
+                loader.loadClass(prefix + "RecentsAnimationDeviceState"),
+                MotionEvent::class.java,
+            )
+        }.onFailure { Log.w(TAG, "Quickstep cannot defer Mini gestures", it) }.getOrNull()
+        defer?.let { method ->
+            entry.hook(method).intercept { chain ->
+                val event = chain.getArg(1) as MotionEvent
+                chain.proceed() == true ||
+                    deferRecents && enabled && event.actionMasked == MotionEvent.ACTION_DOWN &&
+                        event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                        event.call("getDisplayId") == Display.DEFAULT_DISPLAY
+            }
+            // The precompiled launcher can inline the decision into its consumer factory.
+            runCatching { loader.loadClass(prefix + "InputConsumerUtils") }.getOrNull()
+                ?.declaredMethods?.filter { it.name == "createOtherActivityInputConsumer" }
+                ?.forEach { entry.deoptimize(it) }
+        }
         val handler = loader.loadClass(prefix + "AbsSwipeUpHandler")
         val simulator = loader.loadClass(prefix + "util.TaskViewSimulator")
         val home = loader.loadClass(prefix + "SwipeUpAnimationLogic\$SpringAnimationRunner")

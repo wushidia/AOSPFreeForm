@@ -6,7 +6,7 @@ import kotlin.math.*
 
 /** Flyme hit regions and gestures are independent of the original window controls. */
 class FlymeControls(private val host: Windows) {
-    private enum class Part { BAR, PIN, HANDLER, RESIZE, OUTSIDE }
+    private enum class Part { BAR, PIN, HANDLER, RESIZE }
     private data class Target(val task: FloatingTask, val part: Part, val box: RectF, val region: Region)
     private val targets = mutableListOf<Target>()
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -26,20 +26,16 @@ class FlymeControls(private val host: Windows) {
     private var resizeSize = 0
     private var pinchSpan = 0f
     private var pinching = false
-    private var outsideTask: FloatingTask? = null
-    private var outsideTime = 0L
     private var pending: FloatingTask? = null
     private val tap = Runnable { pending?.restore(); pending = null }
     private fun dp(n: Int) = host.dp(n).toFloat()
 
     fun forget(task: FloatingTask) {
-        if (outsideTask === task) outsideTask = null
         if (target?.task === task) { target = null; dragging = false; velocity?.recycle(); velocity = null }
         if (pending === task) { host.main.removeCallbacks(tap); pending = null }
     }
 
     fun cancel() {
-        outsideTask = null
         target?.task?.let { if (dragging) it.rollback(origin) }
         target = null
         velocity?.recycle()
@@ -79,7 +75,7 @@ class FlymeControls(private val host: Windows) {
                 if (host.ime > 0) r.op(0, host.ime, host.screen.width(), host.screen.height(), Region.Op.DIFFERENCE)
                 out.op(r, Region.Op.UNION)
                 targets += Target(t, part, box, Region(r))
-                if (part != Part.OUTSIDE) exclusions += Rect().also { box.roundOut(it) }
+                exclusions += Rect().also { box.roundOut(it) }
             }
             when (t.mode) {
                 Mode.NORMAL -> {
@@ -95,36 +91,13 @@ class FlymeControls(private val host: Windows) {
                 Mode.MINI -> add(Part.PIN, b)
                 Mode.PINNED -> add(Part.HANDLER, b)
             }
+            if (t.mode == Mode.NORMAL) break
             occupied.op(Rect().also { b.roundOut(it) }, Region.Op.UNION)
-            if (t.mode == Mode.NORMAL) {
-                val outside = Region(host.screen)
-                outside.op(occupied, Region.Op.DIFFERENCE)
-                if (host.ime > 0) outside.op(0, host.ime, host.screen.width(), host.screen.height(), Region.Op.DIFFERENCE)
-                out.op(outside, Region.Op.UNION)
-                // Earlier task and decoration targets retain precedence.
-                targets += Target(t, Part.OUTSIDE, RectF(host.screen), Region(outside))
-                break
-            }
         }
         host.decor.systemGestureExclusionRects = exclusions
     }
 
-    var pickerDim = 0f
-
     fun draw(c: Canvas) {
-        val light = host.tasks.values.lastOrNull { (it.visible || it.exiting) && it.flymeDim > 0f }
-        val dim = max(pickerDim, light?.flymeDim ?: 0f)
-        if (dim > 0f) {
-            c.save()
-            if (host.ime > 0) c.clipRect(0, 0, host.screen.width(), host.ime)
-            for (t in host.tasks.values) if (t.visible) c.clipOutPath(outline(t, t.visual))
-            c.drawColor(Color.argb((51 * dim).toInt(), 0, 0, 0))
-            c.restore()
-            if (light != null && light.visible && light.alpha < 1f) {
-                pen.color = Color.argb((51 * dim * (1f - light.alpha)).toInt(), 0, 0, 0)
-                c.drawRoundRect(light.visual, light.radius, light.radius, pen)
-            }
-        }
         val ordered = host.tasks.values.toList().asReversed()
         for (t in ordered) {
             if (!t.visible && t.mode != Mode.PINNED && !t.exiting) continue
@@ -249,14 +222,6 @@ class FlymeControls(private val host: Windows) {
     fun touch(e: MotionEvent): Boolean {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             val hit = targets.firstOrNull { it.region.contains(e.x.toInt(), e.y.toInt()) } ?: return false
-            if (hit.part == Part.OUTSIDE) {
-                target = hit
-                x = e.x
-                y = e.y
-                dragging = false
-                return true
-            }
-            outsideTask = null
             android.util.Log.i(TAG, "Flyme down task=${hit.task.id} part=${hit.part} x=${e.x} y=${e.y}")
             host.main.removeCallbacks(tap)
             if (pending != null && pending !== hit.task) tap.run()
@@ -273,23 +238,6 @@ class FlymeControls(private val host: Windows) {
         }
         val hit = target ?: return true
         val t = hit.task
-        if (hit.part == Part.OUTSIDE) {
-            if (hypot(e.x - x, e.y - y) > ViewConfiguration.get(host.app).scaledTouchSlop) dragging = true
-            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
-                target = null
-                if (dragging || e.actionMasked == MotionEvent.ACTION_CANCEL) outsideTask = null
-                else if (!host.config.flymeDoubleTapOutside ||
-                    (outsideTask === t && e.eventTime - outsideTime <= ViewConfiguration.getDoubleTapTimeout())) {
-                    outsideTask = null
-                    t.exit(true)
-                } else {
-                    outsideTask = t
-                    outsideTime = e.eventTime
-                }
-                dragging = false
-            }
-            return true
-        }
         val dx = e.x - x
         val dy = e.y - y
         val mirror = host.wideScreen && t.flymeWideRight

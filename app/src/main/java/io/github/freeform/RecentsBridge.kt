@@ -240,6 +240,17 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
 
     fun warm() = attach()
 
+    var deferRecents = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (connected) sendDeferRecents()
+        }
+
+    private fun sendDeferRecents() {
+        signal("defer-recents") { putExtra("defer", deferRecents) }
+    }
+
     fun sync() {
         if (connected) signal("tasks") { putExtra("active", host.tasks.keys.toIntArray()) }
     }
@@ -287,6 +298,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         if (event == "ready") {
             connected = true
             sync()
+            sendDeferRecents()
             sendViewport()
             host.main.post { signal("wall") { putExtra("wall", wallpaper) } }
             return

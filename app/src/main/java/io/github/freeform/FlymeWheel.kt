@@ -29,13 +29,16 @@ class FlymeWheel(private val host: Windows) {
         const val INNER_APPS = 4
     }
 
+    private enum class State { HIDDEN, OPENING, OPEN, CLOSE_PENDING, CLOSING }
     private data class Item(val pkg: String?, val icon: Drawable, val label: String)
     private val items = mutableListOf<Item>()
     private val boxes = mutableListOf<RectF>()
     private val picker = FlymeAppPicker(host)
     private var right = false
     private var selected = -1
-    private var attached = false
+    private var state = State.HIDDEN
+    internal val showing get() = state != State.HIDDEN
+    private val interactive get() = state == State.OPENING || state == State.OPEN
     private var confirmUntil = 0L
     private var waitingForSecondStroke = false
     private var downX = 0f
@@ -62,7 +65,8 @@ class FlymeWheel(private val host: Windows) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val view = object : View(host.app) {
         override fun onDraw(c: Canvas) {
-            c.drawColor(0x33000000)
+            // The new window's surface is valid by its first draw, even on a fast reopen.
+            if (showing) host.decor.wheelDim(this)
             boxes.forEachIndexed { i, b ->
                 c.save()
                 val dx = wheelX - b.centerX()
@@ -81,6 +85,7 @@ class FlymeWheel(private val host: Windows) {
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (!interactive) return true
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     selected = boxes.indexOfFirst { it.contains(e.x, e.y) }
@@ -122,12 +127,12 @@ class FlymeWheel(private val host: Windows) {
                 right = e.x > host.screen.centerX()
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!attached && hypot(e.x - downX, e.y - downY) > dp(50)) show()
-                if (attached) hover(e.x, e.y)
+                if (!showing && hypot(e.x - downX, e.y - downY) > dp(50)) show()
+                if (interactive) hover(e.x, e.y)
             }
             MotionEvent.ACTION_UP -> {
-                if (attached && selected >= 0) choose(selected)
-                else if (host.config.flymeWheelDismissOnRelease && attached) dismiss()
+                if (interactive && selected >= 0) choose(selected)
+                else if (host.config.flymeWheelDismissOnRelease) dismiss()
             }
             MotionEvent.ACTION_CANCEL -> hide()
         }
@@ -151,9 +156,9 @@ class FlymeWheel(private val host: Windows) {
         layout()
         val lp = host.layout("FlymeWheel", -1, -1)
         // Input continues to come from Quickstep until that pointer is released.
-        host.decor.prepareLaunch()
+        host.decor.wheelOpened()
         host.wm.addView(view, lp)
-        attached = true
+        state = State.OPENING
         animateWheel(true)
         view.contentDescription = "Flyme 应用轮盘"
         host.main.removeCallbacks(timeout)
@@ -161,19 +166,29 @@ class FlymeWheel(private val host: Windows) {
     }
 
     private fun dismiss() {
+        if (!interactive) return
         host.main.removeCallbacks(timeout)
         selected = -1
-        animateWheel(false)
+        // GestureAppLauncher.l queues one close while expanding and ignores repeats.
+        if (state == State.OPENING) state = State.CLOSE_PENDING
+        else animateWheel(false)
     }
 
     private fun animateWheel(enter: Boolean) {
+        if (!enter) state = State.CLOSING
         val curves = if (enter) opening else closing
         val first = if (enter) .13f else .1f
         val second = if (enter) .25f else .1f
         view.requestedFrameRate = FLYME_ANIMATION_RATE
         animation.play(if (enter) 380 else 200, {
-            view.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
-            if (!enter) hide()
+            when {
+                !enter -> hide()
+                state == State.CLOSE_PENDING -> animateWheel(false)
+                else -> {
+                    state = State.OPEN
+                    view.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+                }
+            }
         }) { s, _ ->
             val a = (s / first).coerceIn(0f, 1f)
             val b = ((s - first) / second).coerceIn(0f, 1f)
@@ -184,6 +199,8 @@ class FlymeWheel(private val host: Windows) {
             val shrink = curves[4].getInterpolation(b)
             val retract = curves[5].getInterpolation(b)
             view.alpha = if (enter) fade.getInterpolation(a) else 1 - fade.getInterpolation(a)
+            // A fully transparent view may skip onDraw.
+            if (!enter && view.alpha == 0f) host.decor.wheelDim(view)
             spin = if (enter) -270 + 275 * turn - 5 * settle else 5 * turn - 275 * settle
             zoom = if (enter) .8f + .25f * grow - .05f * shrink else 1 + .05f * grow - .25f * shrink
             reach = if (enter) extend else 1 - retract
@@ -260,8 +277,12 @@ class FlymeWheel(private val host: Windows) {
         picker.hide()
         host.main.removeCallbacks(timeout)
         animation.stop()
-        if (attached) host.wm.removeViewImmediate(view)
-        attached = false
+        if (showing) {
+            state = State.HIDDEN
+            view.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+            host.decor.wheelClosed()
+            host.wm.removeViewImmediate(view)
+        }
         selected = -1
     }
 }

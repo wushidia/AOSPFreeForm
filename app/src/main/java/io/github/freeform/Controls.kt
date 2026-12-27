@@ -37,6 +37,7 @@ class Controls(val host: Windows) : View(host.app) {
     }
     private val menu = CaptionMenu(host, ::changed)
     private val flyme = FlymeControls(host)
+    private val dim = FlymeDimWindow(host, ::detachIfIdle)
 
     private fun dp(n: Int) = host.dp(n).toFloat()
 
@@ -91,6 +92,7 @@ class Controls(val host: Windows) : View(host.app) {
         host.main.removeCallbacks(releaseIdle)
         requestedFrameRate = REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
         flyme.cancel()
+        dim.release()
         viewTreeObserver.call("removeOnComputeInternalInsetsListener", insets)
         host.wm.removeViewImmediate(this)
         velocity?.recycle()
@@ -123,7 +125,8 @@ class Controls(val host: Windows) : View(host.app) {
             touched = null
             dragging = false
         }
-        if (host.tasks.isEmpty() && !host.split.drawing) detach() else changed()
+        changed()
+        detachIfIdle()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -139,22 +142,31 @@ class Controls(val host: Windows) : View(host.app) {
         } else changed()
     }
 
-    // Prepare the empty (non-touchable) controls surface while the user
-    // chooses a wheel item, instead of paying for its first layout at launch.
-    private val releaseIdle = Runnable {
-        if (host.tasks.isEmpty() && !host.split.drawing && flyme.pickerDim == 0f) detach()
+    fun detachIfIdle() {
+        if (host.tasks.isEmpty() && !host.split.drawing && !host.wheel.showing && !dim.active) detach()
+    }
+    private val releaseIdle = Runnable { detachIfIdle() }
+
+    fun wheelOpened() {
+        host.main.removeCallbacks(releaseIdle)
+        attach()
     }
 
-    fun prepareLaunch() {
-        if (attached || !host.active()) return
-        attach()
+    fun wheelDim(view: View) {
+        if (attached) dim.wheel(view)
+    }
+
+    // Keep the measured controls for a launch, even after a long wheel gesture.
+    fun wheelClosed() {
+        if (!attached) return
+        dim.wheel(null)
+        host.main.removeCallbacks(releaseIdle)
         host.main.postDelayed(releaseIdle, 1500)
     }
 
     fun pickerDim(fraction: Float) {
         if (fraction > 0f) attach()
-        flyme.pickerDim = fraction
-        invalidate()
+        dim.picker(fraction)
     }
 
     private fun updateFrameRate() {
@@ -169,6 +181,7 @@ class Controls(val host: Windows) : View(host.app) {
         targets.clear()
         if (host.config.flyme) {
             updateFrameRate()
+            dim.update()
             flyme.regions(region)
             menu.regions(region)
             requestLayout()
@@ -249,6 +262,7 @@ class Controls(val host: Windows) : View(host.app) {
 
     override fun onDraw(c: Canvas) {
         if (host.config.flyme) {
+            dim.update()
             flyme.draw(c)
             menu.draw(c)
             host.notifications.draw(c)

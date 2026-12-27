@@ -111,8 +111,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     var exiting = false
     private var removing = false
     var moving = false
-    var flymeDim = 0f
-        private set
     var alpha = 1f
     val box = RectF()
     val normal = RectF()
@@ -249,6 +247,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     val visible
         get() = !pendingShare && mode != Mode.PINNED && info.isVisible
 
+    internal val dimsBackground
+        get() = visible && mode == Mode.NORMAL && !exiting && !pinningNow
+
     fun settled() = SystemClock.uptimeMillis() - changed > 450
 
     fun dp(n: Int) = host.dp(n)
@@ -348,7 +349,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 animate(target, 684, .95f, .32f, previous = source.frame, linkage = true)
             } else if (host.config.flyme && !mini && source?.icon == true) {
                 alpha = 0f
-                flymeDim = 0f
                 decorAlpha = 0f
                 animate(target, launch = true)
             } else if (source?.notification == true) {
@@ -366,7 +366,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 decorAlpha = 0f
                 // Start on the destination page. A translucent sheet that never
                 // starts another activity still needs to become interactive.
-                flymeDim = 0f
                 pendingShare = info.baseIntent.shareRequest && host.relays.containsKey(id)
                 if (pendingShare) host.main.postDelayed(showTranslucentSheet, 1500)
                 else animate(target, 380, launch = true)
@@ -544,7 +543,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             else flymeRadius(box)
         } else dp(if (mode == Mode.MINI) 12 else 18).toFloat()
         decorAlpha = if (mode == Mode.NORMAL) 1f else 0f
-        flymeDim = decorAlpha
         barFraction = if (landscape) .21f else .32f
     }
 
@@ -584,7 +582,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             radius = flymeRadius(frame)
             if (mode == Mode.NORMAL) {
                 val ratio = (frame.width() / normal.width()).coerceIn(0f, 1f)
-                flymeDim = ratio
                 decorAlpha = ((ratio - .65f) / .35f).coerceIn(0f, 1f)
             }
         }
@@ -644,9 +641,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     private fun submit(transaction: SurfaceControl.Transaction, highRate: Boolean) {
-        // The Flyme scrim has a moving cutout. Submit the leash with that
-        // drawing, or the previous frame's hole remains visible during a drag.
-        val syncDecor = host.config.flyme && flymeDim > 0f ||
+        // Keep the moving control bar on the same frame as the task.
+        val syncDecor = host.config.flyme && decorAlpha > 0f ||
             snapshot != null || notificationOpening || host.recents.reveal(id) != 1f
         if (!syncDecor || host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) != true) {
             if (highRate) transaction.matchAnimationFrame()
@@ -743,7 +739,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             abs(start.width() - to.width()) > 1f -> FlymeMove.RESIZE
             else -> FlymeMove.RETURN
         }
-        val initialDim = flymeDim
         if (move == FlymeMove.OPEN) {
             start.set(to)
             start.inset(to.width() * .05f, to.height() * .05f)
@@ -774,8 +769,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             if (snapshotAlpha == 0f || end) snapshot = null
             val size = if (end) 1f else move?.scale(s) ?: spring(s, sizeZ, sizeR)
             if (move != null) {
-                val dimDuration = if (move == FlymeMove.CLOSE) .13f else .2f
-                flymeDim = mix(initialDim, if (show) 1f else 0f, if (end) 1f else (s / dimDuration).coerceAtMost(1f))
                 move.bounds(box, start, to, s, size, end)
             } else {
                 box.interpolate(start, to, if (end) 1f else spring(s, z, r), size)
@@ -1026,7 +1019,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         shellFinish = done
         val move = animation.move
         val initialDecor = decorAlpha
-        val initialDim = flymeDim
         val initialBorder = border
         settleTarget.set(animation.target)
         motion.play(move?.millis ?: 620, ::dispose) { s, end ->
@@ -1039,7 +1031,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 border = initialBorder * (1f - size)
                 decorAlpha = initialDecor * (1f - s / .15f).coerceAtLeast(0f)
             } else {
-                flymeDim = initialDim * (1f - s / .2f).coerceAtLeast(0f)
                 fadeFlymeBar(initialDecor, s, end)
             }
             val transaction = SurfaceControl.Transaction()

@@ -10,6 +10,7 @@ import android.widget.*
 /** Corner launcher panel, based on the captured Flyme More applications panel. */
 class FlymeAppPicker(private val host: Windows) {
     private var root: View? = null
+    private var loadId = 0
     private var blurLayer: android.graphics.drawable.Drawable? = null
     private var editing = false
     private var functions = false
@@ -24,7 +25,10 @@ class FlymeAppPicker(private val host: Windows) {
         editing = false
         functions = false
         val catalog = host.catalog
-        catalog.load { apps -> showPanel(catalog, apps, wheelRight) }
+        val request = loadId
+        catalog.load { apps ->
+            if (request == loadId) showPanel(catalog, apps, wheelRight)
+        }
     }
 
     private fun showPanel(catalog: LauncherCatalog, apps: List<LauncherCatalog.App>, wheelRight: Boolean) {
@@ -288,6 +292,8 @@ class FlymeAppPicker(private val host: Windows) {
     }
 
     fun hide() {
+        // A pending catalog callback must not recreate Controls after a hot reload.
+        loadId++
         val panel = root ?: return
         root = null
         blurLayer = null
@@ -297,6 +303,6 @@ class FlymeAppPicker(private val host: Windows) {
         rebuild = null
         host.wm.removeViewImmediate(panel)
         host.decor.pickerDim(0f)
-        if (host.tasks.isEmpty() && !host.split.drawing) host.decor.detach()
+        host.decor.detachIfIdle()
     }
 }
