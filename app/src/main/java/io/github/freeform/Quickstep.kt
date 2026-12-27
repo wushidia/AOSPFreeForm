@@ -73,7 +73,8 @@ class Quickstep(
         val normalState = state.getField("NORMAL").get(null)
         val consumer = loader.loadClass(prefix + "inputconsumers.OtherActivityInputConsumer")
         // FlymeLauncher fixFor1184751: wait for swipe slop before starting Recents.
-        // A speculative transition on DOWN would take focus from Mini's bottom editor.
+        // Starting on DOWN steals focus from Mini's editor and lets the portrait
+        // launcher's fixed-rotation transition fade out the landscape wheel.
         // Android 16 overrides this in LauncherActivityInterface, 17 inherits it.
         val defer = runCatching {
             loader.loadClass(prefix + "LauncherActivityInterface").getMethod(
@@ -81,14 +82,15 @@ class Quickstep(
                 loader.loadClass(prefix + "RecentsAnimationDeviceState"),
                 MotionEvent::class.java,
             )
-        }.onFailure { Log.w(TAG, "Quickstep cannot defer Mini gestures", it) }.getOrNull()
+        }.onFailure { Log.w(TAG, "Quickstep cannot defer Flyme gestures", it) }.getOrNull()
         defer?.let { method ->
             entry.hook(method).intercept { chain ->
                 val event = chain.getArg(1) as MotionEvent
                 chain.proceed() == true ||
-                    deferRecents && enabled && event.actionMasked == MotionEvent.ACTION_DOWN &&
+                    enabled && event.actionMasked == MotionEvent.ACTION_DOWN &&
                         event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
-                        event.call("getDisplayId") == Display.DEFAULT_DISPLAY
+                        event.call("getDisplayId") == Display.DEFAULT_DISPLAY &&
+                        (deferRecents || deferFlymeCorner(chain.getArg(0)!!, event))
             }
             // The precompiled launcher can inline the decision into its consumer factory.
             runCatching { loader.loadClass(prefix + "InputConsumerUtils") }.getOrNull()
