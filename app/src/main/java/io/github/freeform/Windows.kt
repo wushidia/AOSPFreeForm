@@ -68,9 +68,11 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         private set
     private val launcherChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            // In-flight icon decodes finish in the old catalog, not the new cache.
-            catalog = LauncherCatalog(this@Windows)
-            catalog.load { }
+            // A replacement sends PACKAGE_ADDED once the new package is ready.
+            if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
+                intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            catalog = catalog.replacement()
+            catalog.preload()
         }
     }
     val wheel = FlymeWheel(this)
@@ -323,6 +325,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                         tasks.values.forEach { it.reconfigure(rotated) }
                     }
                     Intent.ACTION_SCREEN_OFF -> syncOverlays(true)
+                    Intent.ACTION_USER_UNLOCKED -> catalog.preload()
                     Intent.ACTION_USER_PRESENT,
                     Intent.ACTION_SCREEN_ON -> syncOverlays()
                     Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> { sidebar.dismiss(); wheel.hide() }
@@ -442,11 +445,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 addAction(Intent.ACTION_CONFIGURATION_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_UNLOCKED)
                 addAction(Intent.ACTION_USER_PRESENT)
                 addAction(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
             },
             Context.RECEIVER_NOT_EXPORTED,
         )
+        catalog.preload()
         main.post {
             saved?.forEach { b ->
                 val task = b.getParcelable("info", RunningTaskInfo::class.java)!!

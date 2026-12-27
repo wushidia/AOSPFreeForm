@@ -3,6 +3,8 @@ package io.github.freeform
 import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.UserManager
+import android.util.Log
 import android.util.LruCache
 import java.text.Collator
 import java.util.concurrent.ForkJoinPool
@@ -21,10 +23,22 @@ class LauncherCatalog(private val host: Windows) {
     private val requests = ArrayDeque<Pair<App, (Bitmap) -> Unit>>()
     private var decoding = 0
 
+    // Pending pickers follow the new list. In-flight icon decodes stay in the old cache.
+    fun replacement() = LauncherCatalog(host).also { next ->
+        next.callbacks.addAll(callbacks)
+        callbacks.clear()
+    }
+
     fun load(ready: (List<App>) -> Unit) {
         entries?.let { ready(it); return }
         callbacks += ready
-        if (loading) return
+        preload()
+    }
+
+    fun preload() {
+        if (entries != null || loading) return
+        // Before the first unlock, PackageManager only returns Direct Boot aware launchers.
+        if (!host.app.getSystemService(UserManager::class.java).isUserUnlocked) return
         loading = true
         ForkJoinPool.commonPool().execute {
             val pm = host.app.packageManager
@@ -35,8 +49,10 @@ class LauncherCatalog(private val host: Windows) {
                 App(info, label, if (letter in 'A'..'Z') letter.toString() else "#")
             }.sortedWith(compareBy(Collator.getInstance()) { it.label })
             host.main.post {
+                if (host.catalog !== this) return@post
                 entries = result
                 loading = false
+                Log.i(TAG, "Launcher catalog ready, apps=${result.size}")
                 val pending = callbacks.toList()
                 callbacks.clear()
                 pending.forEach { it(result) }

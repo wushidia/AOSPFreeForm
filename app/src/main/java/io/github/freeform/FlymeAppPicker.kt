@@ -25,10 +25,9 @@ class FlymeAppPicker(private val host: Windows) {
         hide()
         editing = false
         functions = false
-        val catalog = host.catalog
         val request = loadId
-        catalog.load { apps ->
-            if (request == loadId) showPanel(catalog, apps, wheelRight)
+        host.catalog.load { apps ->
+            if (request == loadId) showPanel(host.catalog, apps, wheelRight)
         }
     }
 

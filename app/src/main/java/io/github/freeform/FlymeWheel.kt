@@ -61,7 +61,6 @@ class FlymeWheel(private val host: Windows) {
         PathInterpolator(.33f, 0f, .53f, -.22f), PathInterpolator(.19f, -.06f, .32f, 1f),
         PathInterpolator(.19f, 0f, .32f, 1f), PathInterpolator(.19f, .06f, .32f, 1f),
     )
-    init { host.catalog.load { } }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val view = object : View(host.app) {
         override fun onDraw(c: Canvas) {
