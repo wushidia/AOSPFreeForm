@@ -458,6 +458,7 @@ class Entry : XposedModule() {
         val prefs = getRemotePreferences(GROUP)
         installAppLinks(prefs)
         installWindowBars(loader, prefs)
+        installMiniLifecycle(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
         // BackNavigationController cancels a pending outside tap when it takes the
         // gesture. AOSP normally defers only taps *into* a freeform task.
