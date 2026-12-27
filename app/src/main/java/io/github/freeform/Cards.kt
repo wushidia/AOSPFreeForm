@@ -52,11 +52,26 @@ class Cards {
         )
     }
 
-    fun install(entry: Entry, recents: Class<*>, saved: Bundle?) {
+    fun install(entry: Entry, taskView: Class<*>, saved: Bundle?) {
         saved?.getBundle("frames")?.let { data ->
             for (id in data.keySet()) frames[id.toInt()] = data.getBundle(id)!!
         }
-        val tracker = recents.classLoader!!.loadClass("com.android.quickstep.TopTaskTracker")
+        // The inset preview is only for overview. Quickstep cross-fades the snapshot
+        // with a fullscreen leash, so keeping the inset here draws the app twice.
+        for (method in taskView.declaredMethods.filter { it.name == "launchWithAnimation" }) {
+            entry.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                if (result != null && (frames.isNotEmpty() || bound.isNotEmpty())) {
+                    val card = chain.thisObject as View
+                    // A task can move to front before isVisible becomes true. Drop
+                    // its stored preview too, so the next bind uses the new snapshot.
+                    remove(card.call("getTaskIds") as IntArray)
+                    bind(card)
+                }
+                result
+            }
+        }
+        val tracker = taskView.classLoader!!.loadClass("com.android.quickstep.TopTaskTracker")
         for (m in tracker.declaredMethods) when (m.name) {
             "onTaskRemoved" ->
                 entry.hook(m).intercept { chain ->

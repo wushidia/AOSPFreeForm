@@ -906,8 +906,16 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val oldMode = mode
         mode = if (previous) from else Mode.NORMAL
         if (host.config.flyme) {
-            if (wheelRight != null) {
-                flymeWideRight = wheelRight
+            // A mini can settle on the opposite edge if its preferred slot is occupied.
+            // Use its actual destination even when tapped during the settling animation.
+            val side = when {
+                wheelRight != null -> wheelRight
+                host.wideScreen && oldMode == Mode.MINI && mode == Mode.NORMAL ->
+                    (settleTarget.takeUnless { it.isEmpty } ?: box).centerX() > host.screen.centerX()
+                else -> null
+            }
+            if (side != null) {
+                flymeWideRight = side
                 normal.set(taskGeometry(landscape).visible)
                 syncBounds()
             }

@@ -474,6 +474,25 @@ class Entry : XposedModule() {
         // Display.getRealMetrics reads maxBounds. Fullscreen children of floating
         // tasks must see their own viewport when sizing controls from that API.
         val activity = loader.loadClass("com.android.server.wm.ActivityRecord")
+        // A freeform snapshot cannot cover a fullscreen task. For a warm resume
+        // WM otherwise inserts a splash over the already running activity.
+        activity.declaredMethods.firstOrNull {
+            it.name == "getStartingWindowType" && it.parameterCount == 7 &&
+                it.parameterTypes.last().name == "android.window.TaskSnapshot"
+        }?.let { startingType ->
+            hook(startingType).intercept { chain ->
+                val type = chain.proceed()
+                val snapshot = chain.getArg(6)
+                // newTask, taskSwitch, processRunning, allowTaskSnapshot, activityCreated
+                if (type == 2 && snapshot != null &&
+                    chain.getArg(0) == false && chain.getArg(1) == true &&
+                    chain.getArg(2) == true && chain.getArg(3) == true && chain.getArg(4) == true &&
+                    snapshot.call("getWindowingMode") == FREEFORM &&
+                    chain.thisObject!!.call("getTask")?.call("getWindowingMode") == 1 &&
+                    prefs.getBoolean("enabled", true)
+                ) 0 else type
+            }
+        }
         // Camera compat compares the old activity mode with the new parent mode.
         // A fullscreen child in a freeform task would report a change on every
         // recomputation, including the one requested by camera compat itself.

@@ -33,11 +33,14 @@ class Notifications(private val host: Windows) {
         )
             return null
         val n = sbn.notification
+        // Chat apps can attach bubble metadata even when this is an ordinary banner.
+        val bubble = if (host.config.flyme) n.flags and Notification.FLAG_BUBBLE != 0
+            else n.bubbleMetadata != null
         if (
             n.fullScreenIntent != null ||
                 n.category == Notification.CATEGORY_CALL ||
                 n.category == Notification.CATEGORY_ALARM ||
-                n.bubbleMetadata != null
+                bubble
         )
             return null
         return n.contentIntent?.takeIf {
@@ -213,7 +216,8 @@ class Notifications(private val host: Windows) {
         entry.hook(click).intercept { chain ->
             pending.set(null)
             val row = chain.getArg(0) as? View
-            if (row != null && rowType.isInstance(row) && flymeClickEnabled()) {
+            // SystemUI unpins the banner before sending its PendingIntent.
+            if (row != null && rowType.isInstance(row) && flymeClickEnabled() && isBanner(row)) {
                 val layout = row.field("mPrivateLayout") as? View
                 val intent = layout?.let { eligible(notificationOf(it)) }
                 if (intent != null) {

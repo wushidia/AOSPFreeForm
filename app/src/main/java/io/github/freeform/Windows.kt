@@ -5,6 +5,7 @@ import android.app.ActivityManager.RunningTaskInfo
 import android.content.*
 import android.graphics.*
 import android.os.*
+import android.provider.Settings
 import android.util.Log
 import android.view.*
 import io.github.libxposed.api.XposedModule
@@ -232,6 +233,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     private val refresh = Runnable {
         val before = config
         config = Config.load(prefs)
+        if (!before.enabled && config.enabled) enableMultiWindow()
         if (
             before.enabled != config.enabled ||
                 before.theme != config.theme ||
@@ -385,7 +387,21 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             }
         }
 
+    private fun enableMultiWindow() {
+        val resolver = app.contentResolver
+        for (key in listOf("force_resizable_activities", "enable_non_resizable_multi_window")) {
+            try {
+                if (Settings.Global.getInt(resolver, key, 0) != 1 &&
+                    !Settings.Global.putInt(resolver, key, 1)
+                ) Log.w(TAG, "Failed to enable $key")
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Cannot enable $key", e)
+            }
+        }
+    }
+
     fun start(saved: ArrayList<Bundle>?) {
+        if (config.enabled) enableMultiWindow()
         keyguard.addKeyguardLockedStateListener(app.mainExecutor, lockState)
         recents.start()
         prefs.registerOnSharedPreferenceChangeListener(listener)

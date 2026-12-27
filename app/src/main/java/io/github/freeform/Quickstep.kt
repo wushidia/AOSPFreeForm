@@ -185,7 +185,7 @@ class Quickstep(
                 result
             }
         }
-        cards.install(entry, recents, saved)
+        cards.install(entry, task, saved)
         prefs.registerOnSharedPreferenceChangeListener(listener)
         listen()
         Log.i(TAG, "Quickstep ready")
