@@ -848,13 +848,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     // A dragged Flyme pin is already unfocused and on top. Keep its live
     // position and release velocity rather than starting a new pin transition.
-    fun flingMini(goal: RectF, vx: Float, vy: Float) {
-        val fling = kotlin.math.hypot(vx, vy) > 1000f
-        val deceleration = 3000f * host.density
-        val x = goal.centerX() + if (fling) vx * abs(vx) / (2 * deceleration) else 0f
-        val y = goal.top + if (fling) vy * abs(vy) / (2 * deceleration) else 0f
-        right = x > host.screen.centerX()
-        val target = miniBox(right, y)
+    fun flingMini(onRight: Boolean, top: Float, vx: Float, vy: Float) {
+        right = onRight
+        val target = miniBox(right, top)
         changed = SystemClock.uptimeMillis()
         rememberPin(target)
         settleTarget.set(target)

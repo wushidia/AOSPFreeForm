@@ -218,6 +218,34 @@ class FlymeControls(private val host: Windows) {
         if (wide) goal.offset(if (mirror) -primary else primary, lateral) else goal.offset(lateral, primary)
     }
 
+    private fun releasePin(t: FloatingTask, vx: Float, vy: Float) {
+        val center = host.screen.centerX()
+        val right = goal.centerX() > center
+        val outside = (if (right) goal.right - host.screen.width() else -goal.left) / goal.width()
+        val inward = if (right) -vx else vx
+        // FlymePinWindowControllerImpl.shouldMinimize lets a pull back into the
+        // display cancel hiding, unless it's slow and less than 33% is visible.
+        val hide = outside > .33f && (inward <= 0f || inward < 1000f && 1f - outside < .33f)
+
+        val fling = hypot(vx, vy) > 1000f
+        val deceleration = 3000f * host.density
+        val y = goal.top + if (fling) vy * abs(vy) / (2 * deceleration) else 0f
+        val horizontal = fling && abs(vx) > abs(vy)
+        val sameRow = abs(y - origin.top) < goal.height() * .33f
+        val projectedLeft = goal.left + if (fling) vx * abs(vx) / (2 * deceleration) else 0f
+        val projectedRight = projectedLeft + goal.width()
+        // Flyme's flingToSnapTarget only extends the starting edge offscreen.
+        val outward = horizontal && sameRow && (origin.centerX() > center) == right &&
+            inward < 0f && if (right) projectedLeft > host.screen.width() else projectedRight < 0f
+        if (host.config.edge && (hide || outward)) {
+            t.pin(right, goal.centerY())
+            return
+        }
+        val x = goal.centerX() + if (fling) vx * abs(vx) / (2 * deceleration) else 0f
+        t.flingMini(if (horizontal) vx > 0f else x > center,
+            if (horizontal && sameRow) origin.top else y, vx, vy)
+    }
+
     fun touch(e: MotionEvent): Boolean {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             val hit = targets.firstOrNull { it.region.contains(e.x.toInt(), e.y.toInt()) } ?: return false
@@ -370,10 +398,9 @@ class FlymeControls(private val host: Windows) {
                 dragging = false
                 android.util.Log.i(TAG, "Flyme release task=${t.id} part=${hit.part} dx=$dx dy=$dy vx=$vx vy=$vy")
                 val right = e.x > host.screen.centerX()
-                val fling = if (hit.part == Part.BAR) 1500f else 2000f
+                val fling = 1500f
                 val outside = max(-goal.left, goal.right - host.screen.width()) / goal.width()
-                val side = (abs(vx) > fling && abs(vx) > abs(vy) ||
-                    outside > if (hit.part == Part.BAR) .1f else .33f) && abs(dx) > abs(dy)
+                val side = (abs(vx) > fling && abs(vx) > abs(vy) || outside > .1f) && abs(dx) > abs(dy)
                 when {
                     hit.part == Part.RESIZE -> {
                         if (resizeSize == host.config.flymeSize) t.rollback(origin)
@@ -392,8 +419,8 @@ class FlymeControls(private val host: Windows) {
                         host.flymePinPosition = FlymePinPosition(right, if (up) 0f else 1f)
                         t.exit(true, end = RectF(goal).apply { offsetTo(left, if (up) -height() else host.screen.height().toFloat()) })
                     }
-                    host.config.edge && ((hit.part == Part.PIN && (side || outside > .33f)) || (hit.part == Part.BAR && !host.wideScreen && side)) -> t.pin(right, goal.centerY())
-                    hit.part == Part.PIN -> t.flingMini(goal, vx, vy)
+                    hit.part == Part.PIN -> releasePin(t, vx, vy)
+                    hit.part == Part.BAR && host.config.edge && !host.wideScreen && side -> t.pin(right, goal.centerY())
                     hit.part == Part.BAR && barVelocity < -fling -> t.flymeMini()
                     hit.part == Part.BAR && barVelocity > fling -> t.exit(false)
                     hit.part == Part.BAR -> t.rollback(origin)
