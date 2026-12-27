@@ -40,6 +40,33 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         }
     }
 
+    // FlymeMiniWindowControllerImpl maps both frames even while the IME is
+    // hidden. A reversed animation can reuse either frame before the next layout.
+    fun localIme(out: Any, task: Any, display: Any, bounds: Rect, density: Float, flyme: Boolean) {
+        val ime = out.call("peekSource", imeId) ?: return
+        // Keep the existing policy for Mini and Pin while they yield focus.
+        val normal = task.field("mIsFocusable") == true
+        if (!normal && (!flyme || ime.call("isVisible") != true)) return
+        val frame = (ime.call("getFrame") as Rect).takeUnless { it.isEmpty }
+        val visible = (ime.call("getVisibleFrame") as Rect?)?.takeUnless { it.isEmpty }
+        if (frame == null && visible == null) return
+        val area = display.call("getBounds") as Rect
+        // The first layout can precede Shell's task callback.
+        val current = if (normal) imeBounds(task, flyme, area, bounds) else null
+        val window = current ?: if (flyme) {
+            val geometry = flymeGeometry(bounds.width() > bounds.height(), area.width(), area.height(), density,
+                screenRatio = bounds.width() == area.height() && bounds.height() == area.width() ||
+                    bounds.width() == area.width() && bounds.height() == area.height(),
+                size = prefs.getInt("flymeSize", FLYME_DEFAULT_SIZE),
+                specialSize = bounds.height() == (bounds.width() / .45f).roundToInt())
+            ImeBounds(geometry.visible.bottom, geometry.scale)
+        } else ImeBounds(0f, 1f)
+        val adjusted = copySource.newInstance(ime)
+        if (frame != null) adjusted.call("setFrame", window.local(bounds, frame))
+        if (visible != null) adjusted.call("setVisibleFrame", window.local(bounds, visible))
+        out.call("addSource", adjusted)
+    }
+
     fun localInsets(task: Any, target: Any?, original: Any, activity: Any?): Any {
         val out = newState.newInstance()
         copyTypes.invoke(out, original, Type.ime())
@@ -49,26 +76,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         val density = (display.call("getConfiguration") as Configuration).densityDpi / 160f
         val space = bounds.captionHeight(density)
         val flyme = prefs.getString("theme", "original") == "flyme"
-        // FlymeMiniWindowControllerImpl: map covered pixels back into the app's
-        // logical coordinates. Never change the display's shared IME source.
-        val ime = if (flyme) original.call("peekSource", imeId) else null
-        if (ime != null && ime.call("isVisible") == true) {
-            val area = display.call("getBounds") as Rect
-            val windowFrame = flymeGeometry(bounds.width() > bounds.height(), area.width(), area.height(), density,
-                screenRatio = bounds.width() == area.height() && bounds.height() == area.width() ||
-                    bounds.width() == area.width() && bounds.height() == area.height(),
-                size = prefs.getInt("flymeSize", FLYME_DEFAULT_SIZE),
-                specialSize = bounds.height() == (bounds.width() / .45f).roundToInt())
-            fun local(frame: Rect): Rect {
-                val overlap = (windowFrame.visible.bottom - frame.top).coerceAtLeast(0f)
-                val top = bounds.bottom - (overlap / windowFrame.scale).roundToInt()
-                return Rect(bounds.left, top, bounds.right, bounds.bottom)
-            }
-            val adjusted = copySource.newInstance(ime)
-            adjusted.call("setFrame", local(ime.call("getFrame") as Rect))
-            (ime.call("getVisibleFrame") as Rect?)?.let { adjusted.call("setVisibleFrame", local(it)) }
-            out.call("addSource", adjusted)
-        }
+        localIme(out, task, display, bounds, density, flyme)
         if (target?.call("isRequestedVisible", localBarTypes) == false) return out
         // With a zero top inset LauncherUI still offsets its scrolling header by
         // the display status bar height. Align the overlaid toolbar with it.

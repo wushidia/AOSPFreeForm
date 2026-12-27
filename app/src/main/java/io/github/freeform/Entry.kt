@@ -71,9 +71,8 @@ class Entry : XposedModule() {
             .intercept { chain ->
                 if (chain.thisObject!!.field("mDisplayId") == 0) {
                     val source = chain.getArg(0)!!.call("peekSource", imeId)
-                    val top =
-                        if (source?.call("isVisible") == true) (source.call("getFrame") as Rect).top
-                        else 0
+                    val frame = if (source?.call("isVisible") == true) source.call("getFrame") as Rect else null
+                    val top = frame?.takeUnless { it.isEmpty }?.top ?: 0
                     windows.main.post { windows.keyboard(top) }
                 }
                 chain.proceed()
@@ -461,6 +460,7 @@ class Entry : XposedModule() {
         installMiniLifecycle(loader, prefs)
         installFlymeCornerInput(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
+        installImeBounds(wm)
         // BackNavigationController cancels a pending outside tap when it takes the
         // gesture. AOSP normally defers only taps *into* a freeform task.
         hook(wm.declaredMethods.first { it.name == "shouldDelayTouchOutside" }).intercept { chain ->
@@ -710,6 +710,7 @@ class Entry : XposedModule() {
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         val state = Bundle()
+        detachImeBounds()
         detachFlymeCornerInput()
         shell?.let { windows ->
             onMain {

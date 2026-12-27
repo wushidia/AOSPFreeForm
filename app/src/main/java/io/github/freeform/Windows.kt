@@ -121,11 +121,33 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         get() = keyboardTop != 0 || ime != 0
 
     private val keyboardMotion = Motion()
+    private var pendingKeyboard: Int? = null
+    private val keyboardFrame = Choreographer.FrameCallback {
+        val top = pendingKeyboard ?: return@FrameCallback
+        pendingKeyboard = null
+        if (top != keyboardTop) moveKeyboard(top)
+    }
 
+    // Visibility and frame changes can arrive separately in the same frame.
+    // A show/hide/show burst should leave the running animation alone.
     fun keyboard(top: Int) {
-        if (keyboardTop == top) return
+        if (closed || (pendingKeyboard ?: keyboardTop) == top) return
+        if (pendingKeyboard == null) Choreographer.getInstance().postFrameCallback(keyboardFrame)
+        pendingKeyboard = top
+    }
+
+    private fun resetKeyboard() {
+        Choreographer.getInstance().removeFrameCallback(keyboardFrame)
+        pendingKeyboard = null
+        keyboardMotion.stop()
+        keyboardTop = 0
+        ime = 0
+    }
+
+    private fun moveKeyboard(top: Int) {
         keyboardTop = top
         if (tasks.isEmpty()) {
+            keyboardMotion.stop()
             ime = top
             return
         }
@@ -141,7 +163,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                             sine(seconds / if (top == 0) .18f else .23f),
                         )
                         .roundToInt()
-            tasks.values.forEach {
+            // Flyme adjusts the client in WindowBars. Only its controls follow
+            // the keyboard here, so leave the task surface to its own animation.
+            if (config.flyme) decor.changed()
+            else tasks.values.forEach {
                 if (it.mode == Mode.NORMAL && (it.info.focused || last)) it.render()
             }
         }
@@ -286,16 +311,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
+                    IME_BOUNDS -> tasks.values.forEach { it.publishImeBounds() }
                     Intent.ACTION_CONFIGURATION_CHANGED -> {
                         val old = Rect(screen)
                         metrics = wm.currentWindowMetrics
                         val rotated =
                             old.width() != screen.width() || old.height() != screen.height()
-                        if (rotated) {
-                            keyboardMotion.stop()
-                            keyboardTop = 0
-                            ime = 0
-                        }
+                        if (rotated) resetKeyboard()
                         sidebar.refresh()
                         wheel.hide()
                         tasks.values.forEach { it.reconfigure(rotated) }
@@ -416,6 +438,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         app.registerReceiver(
             events,
             IntentFilter().apply {
+                addAction(IME_BOUNDS)
                 addAction(Intent.ACTION_CONFIGURATION_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
@@ -437,7 +460,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     fun detach(): ArrayList<Bundle> {
         closed = true
         keyguard.removeKeyguardLockedStateListener(lockState)
-        keyboardMotion.stop()
+        resetKeyboard()
         recents.detach()
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
         app.unregisterReceiver(external)

@@ -267,7 +267,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             if (room < r.height()) {
                 // On phones in landscape the IME can take most of the height. Let
                 // the client pan its editor rather than reducing the task to a mini.
-                val height = max(room, r.height() * .82f)
+                val height = max(room, r.height() * MIN_IME_SCALE)
                 val width = r.width() * height / r.height()
                 val left = if (r.centerX() > host.screen.exactCenterX()) r.right - width else r.left
                 r.set(left, r.top, left + width, r.top + height)
@@ -409,6 +409,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             top(this@FloatingTask.mode != Mode.PINNED)
             focus(this@FloatingTask.mode == Mode.NORMAL)
         }
+        publishImeBounds()
     }
 
     fun reconfigure(rotated: Boolean = false) {
@@ -491,6 +492,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         logical.set(target)
         syncBounds()
         change(token) { bounds(contentBounds) }
+        publishImeBounds()
         Log.i(TAG, "orientation $id $direction $old -> $normal logical=$logical")
         animate(destination(), 453, .95f, .36f, pinning = mode == Mode.PINNED, previous = previous)
     }
@@ -922,6 +924,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             focus(this@FloatingTask.mode == Mode.NORMAL)
             order(true)
         }
+        if (!host.config.flyme) publishImeBounds()
         host.raise(this, false)
         if (mode == Mode.NORMAL) {
             atm.call("setFocusedTask", id)
@@ -976,12 +979,14 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun resizeTo(rect: RectF, reshape: Boolean) {
         clamp(rect)
+        val resized = rect.height() != normal.height() || host.config.flyme && rect.bottom != normal.bottom
         normal.set(rect)
         if (reshape) {
             logical.bottom =
                 logical.top + (rect.height() * logical.width() / rect.width()).roundToInt()
             change(token) { bounds(contentBounds) }
         }
+        if (resized || reshape) publishImeBounds()
         animate(normal, if (reshape) 180 else 345, .95f, .28f)
     }
 
