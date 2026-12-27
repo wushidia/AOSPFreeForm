@@ -1,138 +1,150 @@
 package io.github.freeform
 
-import android.content.res.Configuration
-import android.graphics.PointF
+import android.app.BroadcastOptions
+import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.os.ResultReceiver
 import android.util.Log
+import android.view.Display
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ViewConfiguration
-import java.util.WeakHashMap
-import kotlin.math.abs
-import kotlin.math.hypot
 
-private val Quickstep.cornersEnabled
-    get() = enabled && prefs.getString("theme", "original") == "flyme" &&
-        prefs.getBoolean("flymeCorners", true)
+internal const val FLYME_CORNERS = "$PACKAGE.CORNERS"
+private const val NAV_BAR_HIDDEN = 2L
+private const val KEYGUARD_SHOWING = 64L
 
-private val Quickstep.landscape
-    get() = app.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+internal val SharedPreferences.flymeCornersEnabled
+    get() = getBoolean("enabled", true) && getString("theme", "original") == "flyme" &&
+        getBoolean("flymeCorners", true)
 
-// Quickstep sees physical display pixels. The overlay is transformed by
-// the one-handed organizer, so feed it unscaled local coordinates once.
-private fun RectF.local(event: MotionEvent): MotionEvent {
-    val inverse = bottom / height()
-    return MotionEvent.obtain(event).apply { setLocation((event.x - left) * inverse, (event.y - top) * inverse) }
+internal data class CornerRegions(
+    val left: RectF,
+    val right: RectF,
+    val area: RectF?,
+    val threshold: Float,
+    val navHidden: Boolean,
+    val receiver: ResultReceiver?,
+) {
+    val landscape get() = right.right > right.bottom
+
+    // Quickstep's assistant rectangles use the full display. The one-handed
+    // organizer scales the wheel into a smaller viewport on that display.
+    private val inverse = area?.let { it.bottom / it.height() } ?: 1f
+    private fun localX(e: MotionEvent) = (e.x - (area?.left ?: 0f)) * inverse
+    private fun localY(e: MotionEvent) = (e.y - (area?.top ?: 0f)) * inverse
+
+    fun contains(e: MotionEvent): Boolean {
+        val x = localX(e)
+        val y = localY(e)
+        return left.contains(x, y) || right.contains(x, y)
+    }
+
+    fun local(e: MotionEvent) {
+        if (area != null) e.setLocation(localX(e), localY(e))
+    }
 }
 
-private fun Quickstep.inFlymeCorner(device: Any, event: MotionEvent): Boolean {
-    val area = flymeViewport
-    if (area != null && !area.contains(event.x, event.y)) return false
-    val local = area?.local(event) ?: event
-    val corner = device.field("mRotationTouchHelper")!!.call("touchInAssistantRegion", local) == true
-    if (local !== event) local.recycle()
-    return corner
-}
+// Quickstep owns the gesture regions and SysUI restrictions. Publish them before
+// DOWN so the input reader never has to wait for a reply from the launcher.
+internal class FlymeCorners(private val home: Quickstep, private val loader: ClassLoader) {
+    private val main = Handler(Looper.getMainLooper())
+    private val state = loader.loadClass("com.android.quickstep.RecentsAnimationDeviceState")
+    private val contract by lazy { loader.loadClass("com.android.systemui.shared.system.QuickStepContract") }
+    private val repository = state.fields.firstOrNull { it.name == "REPOSITORY_INSTANCE" }
+    private val flagsGetter = state.declaredMethods.firstOrNull { it.name == "getSysuiStateFlags" }
+        ?.name ?: "getSysuiStateFlag"
+    private val update = Runnable { sync() }
+    private var regions: CornerRegions? = null
+    private var detached = false
 
-internal fun Quickstep.deferFlymeCorner(device: Any, event: MotionEvent) =
-    landscape && cornersEnabled && inFlymeCorner(device, event)
+    fun install(entry: Entry) {
+        for (method in state.declaredMethods) when (method.name) {
+            "setSysUIStateFlags", "setSysUIStateFlagsForDisplay", "onDisplayInfoChanged",
+            "setGestureBlockingTaskId" -> entry.hook(method).intercept { chain ->
+                val result = chain.proceed()
+                refresh()
+                result
+            }
+            // Only rejected strokes reach Quickstep. Never turn a long press or
+            // an already released swipe back into an assistant gesture.
+            "canTriggerAssistantAction" -> entry.hook(method).intercept { chain ->
+                val e = chain.getArg(0) as MotionEvent
+                if (regions?.contains(e) == true && e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                    e.call("getDisplayId") == Display.DEFAULT_DISPLAY) false else chain.proceed()
+            }
+        }
+        // Android 17 can inline the one-field SysUI setter in the Binder callback.
+        runCatching {
+            loader.loadClass("com.android.quickstep.sysuiconnection.TISBinder\$onSystemUiStateChanged\$1")
+                .getDeclaredMethod("run")
+        }.getOrNull()?.let { entry.deoptimize(it) }
+    }
 
-internal fun installFlymeCorners(entry: Entry, home: Quickstep, loader: ClassLoader) {
-    val owner = runCatching {
-        loader.loadClass("com.android.quickstep.inputconsumers.AssistantInputConsumer")
-    }.getOrNull() ?: return
-    data class Stroke(
-        val down: PointF,
-        val area: RectF?,
-        val landscape: Boolean,
-        var claimed: Boolean = false,
-        var cancelled: Boolean = false,
-    ) {
-        fun shouldClaim(e: MotionEvent): Boolean {
-            val dx = e.x - down.x
-            val dy = e.y - down.y
-            // WindowModeGestureListener skips the angle check in landscape.
-            if (landscape) return hypot(dx, dy) > ViewConfiguration.get(home.app).scaledTouchSlop
-            val threshold = home.app.resources.displayMetrics.density * 12 * (area?.let { it.height() / it.bottom } ?: 1f)
-            return dy < -threshold && abs(dx) > threshold && hypot(dx, dy) > threshold * 2
-        }
+    fun refresh() {
+        main.removeCallbacks(update)
+        main.post(update)
     }
-    val strokes = WeakHashMap<Any, Stroke>()
-    // QuickStepContract.SYSUI_STATE_NAV_BAR_HIDDEN on the initial down. The
-    // player can reveal transient bars before the stroke is claimed.
-    val navHidden = 2L
-    var hiddenDown = -1L
-    // Assistant availability must not decide whether the Flyme launcher exists.
-    // Preserve Quickstep's lock-task and system gesture restrictions.
-    val state = runCatching { loader.loadClass("com.android.quickstep.RecentsAnimationDeviceState") }.getOrNull()
-    state?.declaredMethods?.firstOrNull { it.name == "canTriggerAssistantAction" && it.parameterCount == 1 }?.let { m ->
-        entry.hook(m).intercept { chain ->
-            if (!home.cornersEnabled) return@intercept chain.proceed()
-            val device = chain.thisObject!!
-            val event = chain.getArg(0) as MotionEvent
-            if (!home.inFlymeCorner(device, event)) return@intercept false
-            val flags = (device.call("getSysuiStateFlags") as Number).toLong()
-            val contract = loader.loadClass("com.android.systemui.shared.system.QuickStepContract")
-            // Only the wheel may start with hidden navigation. Keep all other
-            // restrictions and leave the delegate's real SysUI flags untouched.
-            hiddenDown = if (flags and navHidden != 0L) event.downTime else -1L
-            contract.call("isAssistantGestureDisabled", flags and navHidden.inv()) != true &&
-                device.call("isLockToAppActive") != true
-        }
+
+    fun defer(event: MotionEvent) = regions?.let { it.landscape && it.contains(event) } == true
+
+    private fun readRegions(receiver: ResultReceiver): CornerRegions? {
+        // Android 16 has a singleton, 17 has one device state per display. Read
+        // the live instance even when hot reload missed its initial callbacks.
+        val device = if (repository == null) state.getField("INSTANCE").get(null)!!.call("get", home.app)!!
+            else repository.get(null)!!.call("get", home.app)!!.call("get", Display.DEFAULT_DISPLAY) ?: return null
+        if (device.call("isFullyGesturalNavMode") != true) return null
+        val helper = device.field("mRotationTouchHelper")!!
+        val transformer = helper.field("mOrientationTouchTransformer")!!
+        val left = RectF(transformer.field("mAssistantLeftRegion") as RectF)
+        val right = RectF(transformer.field("mAssistantRightRegion") as RectF)
+        if (left.isEmpty || right.isEmpty) return null
+        val area = home.flymeViewport
+        val scale = area?.let { it.height() / it.bottom } ?: 1f
+        val threshold = if (right.right > right.bottom) ViewConfiguration.get(home.app).scaledTouchSlop.toFloat()
+            else 12 * home.app.resources.displayMetrics.density * scale
+        val flags = (device.call(flagsGetter) as Number).toLong()
+        // Ignore only SYSUI_STATE_NAV_BAR_HIDDEN. Keep the initial value for
+        // Flyme's second-swipe confirmation in fullscreen apps.
+        val allowed = contract.call("isAssistantGestureDisabled", flags and NAV_BAR_HIDDEN.inv()) != true &&
+            flags and KEYGUARD_SHOWING == 0L && device.call("isBubblesExpanded") != true &&
+            device.call("isSystemUiDialogShowing") != true && device.call("isLockToAppActive") != true &&
+            device.field("mGestureBlockingTaskId") == -1
+        return CornerRegions(left, right, area, threshold, flags and NAV_BAR_HIDDEN != 0L, receiver.takeIf { allowed })
     }
-    val method = owner.getDeclaredMethod("onMotionEvent", MotionEvent::class.java)
-    entry.hook(method).intercept { chain ->
-        val consumer = chain.thisObject!!
-        val e = chain.getArg(0) as MotionEvent
-        fun send(event: MotionEvent) {
-            val local = strokes[consumer]?.area?.local(event) ?: event
-            home.signal("flyme-corner") {
-                putExtra("motion", local)
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) putExtra("navHidden", event.downTime == hiddenDown)
+
+    fun sync(force: Boolean = false) {
+        if (detached) return
+        val peer = home.peer
+        val next = if (home.prefs.flymeCornersEnabled && peer != null) runCatching { readRegions(peer) }
+            .onFailure { Log.w(TAG, "Quickstep cannot read Flyme corners", it) }.getOrNull() else null
+        if (force || regions != next) publish(next)
+    }
+
+    private fun publish(next: CornerRegions?) {
+        regions = next
+        val intent = Intent(FLYME_CORNERS).apply {
+            setPackage("android")
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
+            if (next != null) {
+                putExtra("left", next.left)
+                putExtra("right", next.right)
+                putExtra("viewport", next.area)
+                putExtra("threshold", next.threshold)
+                putExtra("navHidden", next.navHidden)
+                putExtra("receiver", next.receiver)
             }
-            if (local !== event) local.recycle()
         }
-        if (!home.cornersEnabled || (e.actionMasked != MotionEvent.ACTION_DOWN && strokes[consumer]?.area != home.flymeViewport)) {
-            val stroke = strokes[consumer]
-            if (stroke != null) {
-                if (stroke.claimed && !stroke.cancelled) {
-                    val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
-                    send(cancel)
-                    cancel.recycle()
-                    stroke.cancelled = true
-                }
-                if (e.actionMasked in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) strokes.remove(consumer)
-                if (stroke.claimed) return@intercept null
-                return@intercept (consumer.field("mDelegate")!!).call("onMotionEvent", e)
-            }
-            return@intercept chain.proceed()
-        }
-        if (e.actionMasked == MotionEvent.ACTION_DOWN)
-            strokes[consumer] = Stroke(PointF(e.x, e.y), home.flymeViewport, home.landscape)
-        val stroke = strokes[consumer] ?: return@intercept chain.proceed()
-        if (stroke.cancelled) {
-            if (e.actionMasked in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) strokes.remove(consumer)
-            return@intercept null
-        }
-        if (!stroke.claimed && e.actionMasked == MotionEvent.ACTION_MOVE && stroke.shouldClaim(e)) {
-            // DelegateInputConsumer.setActive cancels the delegate and pilfers pointers.
-            consumer.call("setActive", e)
-            stroke.claimed = true
-            val down = MotionEvent.obtain(e.downTime, e.downTime,
-                MotionEvent.ACTION_DOWN, stroke.down.x, stroke.down.y, e.metaState)
-            send(down)
-            down.recycle()
-            Log.i(TAG, "Flyme corner claimed x=${stroke.down.x}")
-        }
-        if (stroke.claimed) send(e)
-        else (consumer.field("mDelegate")!!).call("onMotionEvent", e)
-        if (e.actionMasked in listOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL)) {
-            strokes.remove(consumer)
-        } else if (e.pointerCount > 1 && stroke.claimed) {
-            val cancel = MotionEvent.obtain(e).apply { action = MotionEvent.ACTION_CANCEL }
-            send(cancel)
-            cancel.recycle()
-            stroke.cancelled = true
-        }
-        null
+        home.app.sendBroadcast(intent, "android.permission.STATUS_BAR_SERVICE",
+            BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle())
+    }
+
+    fun detach() {
+        detached = true
+        main.removeCallbacks(update)
+        if (regions != null) publish(null)
     }
 }

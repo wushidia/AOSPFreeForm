@@ -21,12 +21,14 @@ class Quickstep(
     private var overview = WeakReference<View>(null)
     val cards = Cards()
     private val gesture = OverviewGesture(this)
+    private val corners = FlymeCorners(this, loader)
     internal val flymeViewport get() = gesture.viewport
     private val moduleResources by lazy { app.packageManager.getResourcesForApplication(PACKAGE) }
     val enabled
         get() = prefs.getBoolean("enabled", true)
 
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "enabled" || key == "theme" || key == "flymeCorners") corners.refresh()
         if (key == "enabled" && !enabled) {
             gesture.cancel()
             cards.clear()
@@ -37,7 +39,11 @@ class Quickstep(
         when (intent.getStringExtra("event")) {
             "covered" -> gesture.covered(intent.getIntExtra("id", -1))
             "defer-recents" -> deferRecents = intent.getBooleanExtra("defer", false)
-            "viewport" -> gesture.viewport = intent.getParcelableExtra("bounds", RectF::class.java)
+            "viewport" -> {
+                gesture.viewport = intent.getParcelableExtra("bounds", RectF::class.java)
+                corners.refresh()
+            }
+            "linked", "corners" -> corners.sync(force = true)
             "goal" ->
                 gesture.goal(
                     intent.getIntExtra("id", -1),
@@ -63,7 +69,7 @@ class Quickstep(
     }
 
     fun install(entry: Entry, saved: Bundle?) {
-        installFlymeCorners(entry, this, loader)
+        corners.install(entry)
         val prefix = "com.android.quickstep."
         val recents = loader.loadClass(prefix + "views.RecentsView")
         val task = loader.loadClass(prefix + "views.TaskView")
@@ -90,7 +96,7 @@ class Quickstep(
                     enabled && event.actionMasked == MotionEvent.ACTION_DOWN &&
                         event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
                         event.call("getDisplayId") == Display.DEFAULT_DISPLAY &&
-                        (deferRecents || deferFlymeCorner(chain.getArg(0)!!, event))
+                        (deferRecents || corners.defer(event))
             }
             // The precompiled launcher can inline the decision into its consumer factory.
             runCatching { loader.loadClass(prefix + "InputConsumerUtils") }.getOrNull()
@@ -258,6 +264,7 @@ class Quickstep(
     }
 
     fun detach(state: Bundle) {
+        corners.detach()
         prefs.unregisterOnSharedPreferenceChangeListener(listener)
         app.unregisterReceiver(this)
         gesture.cancel()

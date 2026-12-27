@@ -1,9 +1,7 @@
 package io.github.freeform
 
 import android.content.ComponentName
-import android.content.Context
 import android.content.SharedPreferences
-import android.view.MotionEvent
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.view.DisplayCutout
@@ -17,35 +15,6 @@ internal val localBarTypes = Type.statusBars() or Type.navigationBars() or Type.
 // The Activity sees a fullscreen viewport, but the parent Task still owns its
 // freeform mode. Physical bars belong to the display behind that task.
 internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPreferences) {
-    // Quickstep pilfers the app stream, but DisplayPolicy independently observes
-    // swipes. A nonzero, unmapped direction disarms only this stroke, without
-    // dispatching any of the four transient-bar callbacks.
-    val gestures = loader.loadClass("com.android.server.wm.SystemGesturesPointerEventListener")
-    hook(gestures.getDeclaredMethod("detectSwipe", MotionEvent::class.java)).intercept { chain ->
-        val direction = chain.proceed() as Int
-        if (direction !in 2..4) return@intercept direction
-        val event = chain.getArg(0) as MotionEvent
-        if (event.pointerCount != 1 || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER ||
-            !prefs.getBoolean("enabled", true) || prefs.getString("theme", "original") != "flyme" ||
-            !prefs.getBoolean("flymeCorners", true)) return@intercept direction
-        val listener = chain.thisObject!!
-        val context = listener.field("mContext") as Context
-        if (context.display?.displayId != 0) return@intercept direction
-        val density = context.resources.displayMetrics.density
-        val w = listener.field("screenWidth") as Int
-        val h = listener.field("screenHeight") as Int
-        val x = (listener.field("mDownX") as FloatArray)[0]
-        val y = (listener.field("mDownY") as FloatArray)[0]
-        // Sony Quickstep gestures_assistant_width = 48dp. Leave straight bottom
-        // swipes, side swipes and non-gesture navigation to the platform.
-        val inward = if (x < w / 2f) event.x - x else x - event.x
-        if (minOf(x, w - x) > 48 * density || h - y > 32 * density ||
-            inward <= 12 * density || y - event.y <= 12 * density) return@intercept direction
-        if (android.provider.Settings.Secure.getInt(context.contentResolver, "navigation_mode", 0) != 2)
-            return@intercept direction
-        -1
-    }
-
     val policy = loader.loadClass("com.android.server.wm.InsetsPolicy")
     val window = loader.loadClass("com.android.server.wm.WindowState")
     val state = loader.loadClass("android.view.InsetsState")

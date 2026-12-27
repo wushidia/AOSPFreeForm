@@ -155,7 +155,7 @@ class FlymeWheel(private val host: Windows) {
         items.add(min(OUTER_APPS, items.size), Item(null, resources.getDrawable(R.drawable.icon_gesture_more_app, null), "更多应用"))
         layout()
         val lp = host.layout("FlymeWheel", -1, -1)
-        // Input continues to come from Quickstep until that pointer is released.
+        // The corner gesture keeps its original input stream until release.
         host.decor.wheelOpened()
         host.wm.addView(view, lp)
         state = State.OPENING

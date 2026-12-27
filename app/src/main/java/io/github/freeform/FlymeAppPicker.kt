@@ -10,6 +10,7 @@ import android.widget.*
 /** Corner launcher panel, based on the captured Flyme More applications panel. */
 class FlymeAppPicker(private val host: Windows) {
     private var root: View? = null
+    private var dismissing = false
     private var loadId = 0
     private var blurLayer: android.graphics.drawable.Drawable? = null
     private var editing = false
@@ -50,7 +51,17 @@ class FlymeAppPicker(private val host: Windows) {
             includeFontPadding = false
         }
         val geometry = g.visible
-        val panel = LinearLayout(ctx).apply {
+        val panel = object : LinearLayout(ctx) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (dismissing) return true
+                if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+                    (event.x < 0 || event.y < 0 || event.x >= width || event.y >= height)) {
+                    dismiss(this)
+                    return true
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(10), dp(8))
             background = GradientDrawable().apply {
@@ -215,10 +226,10 @@ class FlymeAppPicker(private val host: Windows) {
         rebuild?.invoke()
         val lp = host.layout("FlymeApps", geometry.width().toInt(), geometry.height().toInt(),
             geometry.left.toInt(), geometry.top.toInt())
-        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv() or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-        panel.setOnTouchListener { _, event ->
-            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) { dismiss(panel); true } else false
-        }
+        // The shared dim sits below Mini. Keep outside touches on the picker
+        // itself until it finishes fading, including taps over a live task.
+        lp.flags = lp.flags and (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL).inv()
         panel.isFocusableInTouchMode = true
         panel.setOnKeyListener { _, key, event ->
             if (key == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) { dismiss(panel); true } else false
@@ -252,6 +263,8 @@ class FlymeAppPicker(private val host: Windows) {
     }
 
     private fun dismiss(panel: View, launching: Boolean = false) {
+        if (dismissing || root !== panel) return
+        dismissing = true
         // The blur region otherwise keeps SurfaceFlinger recomputing the new
         // task's background even after the picker surface is fully transparent.
         blurLayer?.call("setBlurRadius", 0)
@@ -296,6 +309,7 @@ class FlymeAppPicker(private val host: Windows) {
         loadId++
         val panel = root ?: return
         root = null
+        dismissing = false
         blurLayer = null
         host.main.removeCallbacks(releasePanel)
         motion.stop()

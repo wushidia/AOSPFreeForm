@@ -10,7 +10,7 @@ import android.view.*
 
 const val LAUNCHER = "com.android.launcher3"
 private const val TO_SHELL = "$PACKAGE.RECENTS"
-private const val TO_HOME = "$PACKAGE.QUICKSTEP"
+internal const val TO_HOME = "$PACKAGE.QUICKSTEP"
 
 enum class Origin {
     FULL,
@@ -21,7 +21,8 @@ enum class Origin {
 // ResultReceiver so their hardware buffers never become broadcast extras.
 abstract class RecentsChannel(val app: android.app.Application) : BroadcastReceiver() {
     private val home = app.packageName == LAUNCHER
-    private var peer: ResultReceiver? = null
+    internal var peer: ResultReceiver? = null
+        private set
     private val receiver =
         object : ResultReceiver(Handler(Looper.getMainLooper())) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle) {
@@ -53,9 +54,10 @@ abstract class RecentsChannel(val app: android.app.Application) : BroadcastRecei
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        peer = intent.getParcelableExtra("receiver", ResultReceiver::class.java)
+        intent.getParcelableExtra("receiver", ResultReceiver::class.java)?.let { peer = it }
         when (intent.getStringExtra("event")) {
             "connect" -> connect("ready")
+            "linked", "corners" -> receive(intent)
             "ready" -> {
                 connect("linked")
                 receive(intent)
