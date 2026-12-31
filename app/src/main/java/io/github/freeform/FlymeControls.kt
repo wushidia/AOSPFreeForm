@@ -8,7 +8,7 @@ import kotlin.math.*
 class FlymeControls(private val host: Windows) {
     private enum class Part { BAR, PIN, HANDLER, RESIZE }
     private enum class BarState { NORMAL, MINI, FULLSCREEN }
-    private data class Target(val task: FloatingTask, val part: Part, val box: RectF, val region: Region)
+    private data class Target(val task: FloatingTask, val part: Part, val region: Region)
     private val targets = mutableListOf<Target>()
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val outline = Path()
@@ -24,6 +24,8 @@ class FlymeControls(private val host: Windows) {
     private var x = 0f
     private var y = 0f
     private var dragging = false
+    private var minimizing = false
+    private var interruptedPin: FlymePinSnap? = null
     private var barState = BarState.NORMAL
     private var barPointer = 0
     private var barStartX = 0f
@@ -44,10 +46,21 @@ class FlymeControls(private val host: Windows) {
         if (pending === task) { host.main.removeCallbacks(tap); pending = null }
     }
 
+    private fun cancelDrag(hit: Target) {
+        val snap = interruptedPin
+        when {
+            hit.part == Part.BAR -> hit.task.returnFlymeBar()
+            hit.task.pullingMini -> hit.task.settleMiniPin()
+            snap != null && hit.task.mode == Mode.MINI -> hit.task.flingMini(snap, 0f, 0f)
+            dragging -> hit.task.rollback(origin)
+        }
+    }
+
     fun cancel() {
         target?.let {
-            if (it.part == Part.BAR) it.task.returnFlymeBar()
-            else if (dragging) it.task.rollback(origin)
+            if (it.part == Part.HANDLER && it.task.from == Mode.MINI)
+                it.task.pressMiniHandle(false, android.os.SystemClock.uptimeMillis())
+            cancelDrag(it)
         }
         target = null
         velocity?.recycle()
@@ -78,33 +91,45 @@ class FlymeControls(private val host: Windows) {
         targets.clear()
         val occupied = Region()
         val exclusions = mutableListOf<Rect>()
+        val handles = mutableListOf<FloatingTask>()
+        fun add(t: FloatingTask, part: Part, box: RectF) {
+            val bounds = Rect().also { box.roundOut(it) }
+            val r = Region(bounds)
+            r.op(occupied, Region.Op.DIFFERENCE)
+            if (host.ime > 0) r.op(0, host.ime, host.screen.width(), host.screen.height(), Region.Op.DIFFERENCE)
+            out.op(r, Region.Op.UNION)
+            targets += Target(t, part, r)
+            exclusions += bounds
+            if (part == Part.PIN || part == Part.HANDLER) occupied.op(bounds, Region.Op.UNION)
+        }
+        // The moving Pin and its incoming handler can both be on screen.
+        // Every visible Pin is above the shared handler layer, regardless of task order.
+        var normal: FloatingTask? = null
         for (t in host.tasks.values.toList().asReversed()) {
-            if (t.exiting || !t.visible && t.mode != Mode.PINNED) continue
-            val b = t.visual
-            fun add(part: Part, box: RectF) {
-                val r = Region(Rect().also { box.roundOut(it) })
-                r.op(occupied, Region.Op.DIFFERENCE)
-                if (host.ime > 0) r.op(0, host.ime, host.screen.width(), host.screen.height(), Region.Op.DIFFERENCE)
-                out.op(r, Region.Op.UNION)
-                targets += Target(t, part, box, Region(r))
-                exclusions += Rect().also { box.roundOut(it) }
-            }
+            if (t.exiting) continue
             when (t.mode) {
-                Mode.NORMAL -> {
-                    // Corners win where the 180dp handler overlaps them on small windows.
-                    if (host.wideScreen) for (cy in listOf(b.top, b.bottom)) {
-                        val cx = t.controlX(b, dp(14))
-                        add(Part.RESIZE, RectF(cx - dp(14), cy - dp(24), cx + dp(14), cy + dp(24)))
-                    } else for (cx in listOf(b.left, b.right)) {
-                        add(Part.RESIZE, RectF(cx - dp(24), b.bottom, cx + dp(24), b.bottom + dp(28)))
-                    }
-                    add(Part.BAR, t.bar(b))
+                Mode.NORMAL -> if (t.visible) {
+                    normal = t
+                    break
                 }
-                Mode.MINI -> add(Part.PIN, b)
-                Mode.PINNED -> add(Part.HANDLER, b)
+                Mode.MINI -> {
+                    if (t.visible) add(t, Part.PIN, t.visual)
+                    if (t.enteringHandle != null) handles += t
+                }
+                Mode.PINNED -> handles += t
             }
-            if (t.mode == Mode.NORMAL) break
-            occupied.op(Rect().also { b.roundOut(it) }, Region.Op.UNION)
+        }
+        for (t in handles) add(t, Part.HANDLER, t.enteringHandle ?: t.box)
+        normal?.let { t ->
+            val b = t.visual
+            // Corners win where the 180dp handler overlaps them on small windows.
+            if (host.wideScreen) for (cy in listOf(b.top, b.bottom)) {
+                val cx = t.controlX(b, dp(14))
+                add(t, Part.RESIZE, RectF(cx - dp(14), cy - dp(24), cx + dp(14), cy + dp(24)))
+            } else for (cx in listOf(b.left, b.right)) {
+                add(t, Part.RESIZE, RectF(cx - dp(24), b.bottom, cx + dp(24), b.bottom + dp(28)))
+            }
+            add(t, Part.BAR, t.bar(b))
         }
         host.decor.systemGestureExclusionRects = exclusions
     }
@@ -112,12 +137,12 @@ class FlymeControls(private val host: Windows) {
     fun draw(c: Canvas) {
         val ordered = host.tasks.values.toList().asReversed()
         for (t in ordered) {
-            if (!t.visible && t.mode != Mode.PINNED && !t.exiting) continue
+            if (!t.visible && !t.exiting) continue
             val b = t.visual
             c.save()
             for (other in ordered) {
                 if (other === t) break
-                if (other.visible || other.mode == Mode.PINNED) c.clipOutRect(other.visual)
+                if (other.visible) c.clipOutRect(other.visual)
             }
             t.snapshot?.let { bitmap ->
                 c.save()
@@ -129,20 +154,6 @@ class FlymeControls(private val host: Windows) {
             if (t.notificationOpening && t.cover > .01f) {
                 drawNotificationCard(c, b, t.radius, t.notificationIcon ?: t.icon,
                     t.cover, pen, host)
-            }
-            val handle = if (t.mode == Mode.PINNED) b else t.flymeHandle
-            if (handle != null) {
-                val opacity = if (t.mode == Mode.PINNED) 1f else t.handleAlpha
-                pen.color = Color.argb((140 * opacity).toInt(), 77, 77, 77)
-                val r = dp(11)
-                val cx = if (t.right) handle.right - dp(11) else handle.left + dp(11)
-                val cy = handle.centerY()
-                c.drawRoundRect(if (t.right) handle.left else handle.left - r, handle.top,
-                    if (t.right) handle.right + r else handle.right, handle.bottom, r, r, pen)
-                pen.color = Color.WHITE
-                pen.alpha = (230 * opacity).toInt()
-                val half = host.density * 1.5f
-                c.drawRoundRect(cx - half, cy - dp(24), cx + half, cy + dp(24), half, half, pen)
             }
             val barFrame = t.flymeExitBar ?: b
             if ((t.flymeExitBar != null || t.mode == Mode.NORMAL && !t.expanding) &&
@@ -274,8 +285,8 @@ class FlymeControls(private val host: Windows) {
         }
     }
 
-    private fun touchBar(t: FloatingTask, e: MotionEvent) {
-        // Track velocity in the same display coordinates as the drag.
+    // Track velocity in the same display coordinates as the drag.
+    private fun trackVelocity(e: MotionEvent) {
         val localX = e.x
         val localY = e.y
         e.setLocation(e.rawX, e.rawY)
@@ -284,6 +295,10 @@ class FlymeControls(private val host: Windows) {
         } finally {
             e.setLocation(localX, localY)
         }
+    }
+
+    private fun touchBar(t: FloatingTask, e: MotionEvent) {
+        trackVelocity(e)
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             barPointer = e.getPointerId(e.actionIndex)
             barState = BarState.NORMAL
@@ -320,49 +335,104 @@ class FlymeControls(private val host: Windows) {
         }
     }
 
-    private fun releasePin(t: FloatingTask, vx: Float, vy: Float) {
-        val center = host.screen.centerX()
-        val right = goal.centerX() > center
-        val outside = (if (right) goal.right - host.screen.width() else -goal.left) / goal.width()
-        val inward = if (right) -vx else vx
-        // FlymePinWindowControllerImpl.shouldMinimize lets a pull back into the
-        // display cancel hiding, unless it's slow and less than 33% is visible.
-        val hide = outside > .33f && (inward <= 0f || inward < 1000f && 1f - outside < .33f)
+    private fun dragPin(t: FloatingTask, dx: Float, dy: Float) {
+        val top = host.flymePinTop(origin.top + dy.roundToInt(), origin.height())
+        goal.offsetTo(origin.left + dx.roundToInt(), top)
+        t.box.set(goal)
+        t.render()
+        if (!dismissTarget(goal)) minimizeFeedback(host.shouldMinimizePin(goal, 0f))
+    }
 
-        val fling = hypot(vx, vy) > 1000f
-        val deceleration = 3000f * host.density
-        val y = goal.top + if (fling) vy * abs(vy) / (2 * deceleration) else 0f
-        val horizontal = fling && abs(vx) > abs(vy)
-        val sameRow = abs(y - origin.top) < goal.height() * .33f
-        val projectedLeft = goal.left + if (fling) vx * abs(vx) / (2 * deceleration) else 0f
-        val projectedRight = projectedLeft + goal.width()
-        // Flyme's flingToSnapTarget only extends the starting edge offscreen.
-        val outward = horizontal && sameRow && (origin.centerX() > center) == right &&
-            inward < 0f && if (right) projectedLeft > host.screen.width() else projectedRight < 0f
-        if (host.config.edge && (hide || outward)) {
-            t.pin(right, goal.centerY())
+    private fun minimizeFeedback(hide: Boolean) {
+        if (hide && !minimizing) host.decor.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        minimizing = hide
+    }
+
+    private fun dismissTarget(frame: RectF) =
+        frame.right >= 0 && frame.left <= host.screen.width() &&
+            max(-frame.top, frame.bottom - host.screen.height()) / frame.height() > .3f
+
+    private fun releasePin(t: FloatingTask, start: Point, vx: Float, vy: Float, minimized: Boolean) {
+        val frame = t.box
+        val height = host.screen.height()
+        // Flyme checks the window's vertical overhang before choosing a side.
+        if (dismissTarget(frame) && (hypot(vx, vy) < 1000f ||
+                vy < 0f && frame.top < 0f || vy > 0f && frame.bottom > height)) {
+            val up = frame.top < 0f
+            host.flymePinPosition = FlymePinPosition(frame.centerX() > host.screen.centerX(), if (up) 0f else 1f)
+            t.exit(true, end = RectF(frame).apply { offsetTo(left, if (up) -height() else height.toFloat()) })
             return
         }
-        val x = goal.centerX() + if (fling) vx * abs(vx) / (2 * deceleration) else 0f
-        t.flingMini(if (horizontal) vx > 0f else x > center,
-            if (horizontal && sameRow) origin.top else y, vx, vy)
+        val snap = host.flymePinSnap(frame, start, vx, vy, minimized)
+        if (!minimized) minimizeFeedback(snap.minimized)
+        t.flingMini(snap, vx, vy)
+    }
+
+    // MiniModeHandlerWindow starts translation at the first MOVE past slop.
+    // Its fling origin is the outer edge of the handler at release.
+    private fun touchMiniHandle(t: FloatingTask, e: MotionEvent) {
+        trackVelocity(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                t.pressMiniHandle(true, e.eventTime)
+                x = e.rawX.toInt().toFloat()
+                y = e.rawY.toInt().toFloat()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging) {
+                    val slop = (ViewConfiguration.get(host.app).scaledTouchSlop * .6f).toInt()
+                    if (abs(e.rawX - x) <= slop && abs(e.rawY - y) <= slop) return
+                    x = e.rawX.toInt().toFloat()
+                    y = e.rawY.toInt().toFloat()
+                    dragging = true
+                    t.beginMiniPull()
+                }
+                if (t.pullingMini) t.dragMiniHandle(origin, e.rawX.toInt() - x.toInt(), e.rawY.toInt() - y.toInt())
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                t.pressMiniHandle(false, e.eventTime)
+                if (t.pullingMini) t.settleMiniPin()
+                forget(t)
+            }
+            MotionEvent.ACTION_UP -> {
+                t.pressMiniHandle(false, e.eventTime)
+                val moved = dragging
+                velocity?.computeCurrentVelocity(1000, ViewConfiguration.get(host.app).scaledMaximumFlingVelocity.toFloat())
+                val vx = velocity?.xVelocity ?: 0f
+                val vy = velocity?.yVelocity ?: 0f
+                forget(t)
+                if (!moved) {
+                    t.restore(true)
+                    return
+                }
+                if (!t.pullingMini) return
+                val handle = t.flymeHandle ?: return
+                val outer = if (t.right) handle.right + barPx(10) else handle.left - barPx(10)
+                val start = Point(outer.toInt(), handle.top.toInt())
+                releasePin(t, start, vx, vy, minimized = true)
+            }
+        }
     }
 
     fun touch(e: MotionEvent): Boolean {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             val hit = targets.firstOrNull { it.region.contains(e.x.toInt(), e.y.toInt()) } ?: return false
+            if (hit.part == Part.HANDLER && hit.task.from == Mode.MINI &&
+                hit.task.lastHandleUp != 0L && e.eventTime - hit.task.lastHandleUp < 550L) return true
             host.main.removeCallbacks(tap)
             if (pending != null && pending !== hit.task) tap.run()
             target = hit
+            interruptedPin = hit.task.catchMini(hit.part == Part.HANDLER)
             val bar = hit.part == Part.BAR
-            x = if (bar) e.rawX else e.x
-            y = if (bar) e.rawY else e.y
+            x = if (bar || hit.part == Part.PIN) e.rawX else e.x
+            y = if (bar || hit.part == Part.PIN) e.rawY else e.y
             android.util.Log.i(TAG, "Flyme down task=${hit.task.id} part=${hit.part} x=$x y=$y")
             resizeSize = host.config.flymeSize
             // A new bar gesture cancels any return and starts from the saved NORMAL bounds.
             origin.set(if (bar) hit.task.normal else hit.task.visual)
             goal.set(origin)
             dragging = false
+            minimizing = false
             velocity?.recycle()
             velocity = VelocityTracker.obtain()
             if (hit.task.mode == Mode.NORMAL) host.raise(hit.task)
@@ -373,11 +443,16 @@ class FlymeControls(private val host: Windows) {
             touchBar(t, e)
             return true
         }
-        velocity?.addMovement(e)
-        val dx = e.x - x
-        val dy = e.y - y
-        if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2 &&
-            hit.part == Part.PIN) {
+        if (hit.part == Part.HANDLER && t.from == Mode.MINI) {
+            touchMiniHandle(t, e)
+            return true
+        }
+        val pin = hit.part == Part.PIN
+        if (pin) trackVelocity(e) else velocity?.addMovement(e)
+        val dx = (if (pin) e.rawX else e.x) - x
+        val dy = (if (pin) e.rawY else e.y) - y
+        if (pin && e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
+            interruptedPin = null
             pinchSpan = hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0)).coerceAtLeast(1f)
             origin.set(t.box)
             pinching = true
@@ -425,7 +500,10 @@ class FlymeControls(private val host: Windows) {
                 }
                 if (!dragging) return true
                 goal.set(origin)
-                if (hit.part == Part.RESIZE) {
+                if (pin) {
+                    dragPin(t, dx, dy)
+                    return true
+                } else if (hit.part == Part.RESIZE) {
                     val horizontal = if (host.wideScreen) (if (t.flymeWideRight) -dx else dx) / origin.width()
                         else (if (x > origin.centerX()) dx else -dx) * 2 / origin.width()
                     val vertical = if (host.wideScreen) (if (y > origin.centerY()) dy else -dy) * 2 / origin.height()
@@ -435,24 +513,25 @@ class FlymeControls(private val host: Windows) {
                     goal.set(t.flymeResizeFrame(resizeSize))
                 } else if (hit.part == Part.HANDLER) {
                     val center = origin.centerY() + dy
-                    goal.set(t.bubbleBox(t.right, if (t.from == Mode.NORMAL) center.coerceIn(
-                        t.normal.top + origin.height() / 2, t.normal.bottom - origin.height() / 2) else center))
-                } else goal.offset(dx, dy)
+                    goal.set(t.bubbleBox(t.right, center.coerceIn(
+                        t.normal.top + origin.height() / 2, t.normal.bottom - origin.height() / 2)))
+                }
                 t.follow.move(goal)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (hit.part == Part.PIN) {
+                if (pin) {
                     velocity?.computeCurrentVelocity(1000, ViewConfiguration.get(host.app).scaledMaximumFlingVelocity.toFloat())
                 } else velocity?.computeCurrentVelocity(1000)
-                val vx = velocity?.xVelocity ?: 0f
-                val vy = velocity?.yVelocity ?: 0f
+                val pointer = e.getPointerId(e.actionIndex)
+                val vx = (if (pin) velocity?.getXVelocity(pointer) else velocity?.xVelocity) ?: 0f
+                val vy = (if (pin) velocity?.getYVelocity(pointer) else velocity?.yVelocity) ?: 0f
                 velocity?.recycle()
                 velocity = null
                 target = null
                 t.follow.stop()
                 t.moving = false
                 if (e.actionMasked == MotionEvent.ACTION_CANCEL) {
-                    if (dragging) t.rollback(origin)
+                    cancelDrag(hit)
                     dragging = false
                     return true
                 }
@@ -472,7 +551,6 @@ class FlymeControls(private val host: Windows) {
                 }
                 dragging = false
                 android.util.Log.i(TAG, "Flyme release task=${t.id} part=${hit.part} dx=$dx dy=$dy vx=$vx vy=$vy")
-                val right = e.x > host.screen.centerX()
                 when {
                     hit.part == Part.RESIZE -> {
                         if (resizeSize == host.config.flymeSize) t.rollback(origin)
@@ -486,12 +564,10 @@ class FlymeControls(private val host: Windows) {
                         if (inward > abs(dy) && inward > origin.width()) t.restore(true)
                         else t.pin(t.right, goal.centerY())
                     }
-                    hit.part == Part.PIN && (e.y < dp(40) || e.y > host.screen.height() - dp(70)) -> {
-                        val up = e.y < dp(40)
-                        host.flymePinPosition = FlymePinPosition(right, if (up) 0f else 1f)
-                        t.exit(true, end = RectF(goal).apply { offsetTo(left, if (up) -height() else host.screen.height().toFloat()) })
+                    pin -> {
+                        val start = Point(origin.left.roundToInt(), origin.top.roundToInt())
+                        releasePin(t, start, vx, vy, minimized = false)
                     }
-                    hit.part == Part.PIN -> releasePin(t, vx, vy)
                 }
             }
         }

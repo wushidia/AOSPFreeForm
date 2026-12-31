@@ -6,15 +6,33 @@ import kotlin.math.*
 
 internal const val FLYME_ANIMATION_RATE = 120f
 
-// Unit-mass spring used by FlymePinFlingAnimationAdapter, with px/s initial velocity.
-internal fun pinSpring(start: Float, end: Float, velocity: Float, seconds: Float): Float {
-    val omega = sqrt(200f)
-    val decay = .75f * omega
-    val frequency = sqrt(200f - decay * decay)
-    val offset = start - end
-    val phase = frequency * seconds
-    return end + exp(-decay * seconds) *
-        (offset * cos(phase) + (velocity + decay * offset) / frequency * sin(phase))
+// FlymePinFlingAnimationAdapter runs one SpringForce per axis with px/s initial velocity.
+internal class PinSpring(start: Float, private val end: Float, velocity: Float, damping: Float = .75f) {
+    private val offset = start - end
+    private val decay = damping * sqrt(200f)
+    private val frequency = sqrt(200f * (1f - damping * damping))
+    private val slope = velocity + decay * offset
+    var settled = false
+        private set
+
+    fun at(seconds: Float): Float {
+        if (settled) return end
+        val envelope = exp(-decay * seconds)
+        val distance: Float
+        val speed: Float
+        if (frequency == 0f) {
+            // Critical damping when the MINI is moving off screen.
+            distance = envelope * (offset + slope * seconds)
+            speed = envelope * slope - decay * distance
+        } else {
+            val sin = sin(frequency * seconds)
+            val cos = cos(frequency * seconds)
+            distance = envelope * (offset * cos + slope / frequency * sin)
+            speed = envelope * (slope * cos - frequency * offset * sin) - decay * distance
+        }
+        settled = abs(distance) < .75f && abs(speed) < .75f * 62.5f
+        return if (settled) end else end + distance
+    }
 }
 
 // Timing from SunOS PopUpViewModeAnimation / PopUpViewVisibilityAnimation.

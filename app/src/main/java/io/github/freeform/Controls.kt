@@ -37,6 +37,7 @@ class Controls(val host: Windows) : View(host.app) {
     }
     private val menu = CaptionMenu(host, ::changed)
     private val flyme = FlymeControls(host)
+    internal val handles = FlymeHandleLayer(host)
     private val dim = FlymeDimWindow(host, ::detachIfIdle)
 
     private fun dp(n: Int) = host.dp(n).toFloat()
@@ -92,6 +93,7 @@ class Controls(val host: Windows) : View(host.app) {
         host.main.removeCallbacks(releaseIdle)
         requestedFrameRate = REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
         flyme.cancel()
+        handles.release()
         dim.release()
         viewTreeObserver.call("removeOnComputeInternalInsetsListener", insets)
         host.wm.removeViewImmediate(this)
@@ -263,6 +265,7 @@ class Controls(val host: Windows) : View(host.app) {
     override fun onDraw(c: Canvas) {
         if (host.config.flyme) {
             dim.update()
+            handles.update()
             flyme.draw(c)
             menu.draw(c)
             host.notifications.draw(c)

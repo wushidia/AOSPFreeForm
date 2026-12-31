@@ -60,14 +60,26 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     fun flymeResizeFrame(size: Int) = taskGeometry(landscape, size).visible
 
     private fun pinRange(): Pair<Float, Float> {
-        val top = max(host.safe.top.toFloat(), host.density * if (host.wideScreen) 16f else 42.67f)
-        val bottom = host.screen.height() - dp(if (host.wideScreen) 16 else 110) - miniBox(right, top).height()
-        return top to max(top, bottom)
+        val size = host.flymePinSize(logical, flymePinLarge)
+        val movement = host.flymePinMovement(size.x, size.y)
+        return movement.top.toFloat() to movement.bottom.toFloat()
     }
 
     // The session default is shared, but rotation must preserve each task's own anchor.
     private var miniAnchor = 0f
     private var handleAnchor = .5f
+    // Flyme retains the full Pin window behind the much smaller SystemUITools handler.
+    private val minimizedMini = RectF()
+
+    private fun positionMinimizedMini(center: Float? = null) {
+        val size = host.flymePinSize(logical, flymePinLarge)
+        val movement = host.flymePinMovement(size.x, size.y)
+        val left = if (right) host.screen.width() else -size.x
+        val top = center?.let { it - size.y / 2f }
+            ?: mix(movement.top.toFloat(), movement.bottom.toFloat(), miniAnchor).roundToInt().toFloat()
+        minimizedMini.set(0f, 0f, size.x.toFloat(), size.y.toFloat())
+        minimizedMini.offsetTo(left.toFloat(), host.flymePinTop(top, minimizedMini.height()))
+    }
 
     private fun rememberPin(frame: RectF) {
         val (top, bottom) = pinRange()
@@ -190,8 +202,17 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private var lastDirection: Int? = null
 
     private var pinningNow = false
+    private var miniSnap: FlymePinSnap? = null
+    internal val pullingMini
+        get() = mode == Mode.MINI && pinningNow && moving
+    internal val enteringHandle
+        get() = flymeHandle?.takeIf { mode == Mode.MINI && pinningNow && handleAlpha > 0f }
     private val handleFade = android.view.animation.PathInterpolator(.42f, 0f, .58f, 1f)
     var handleAlpha = 0f
+        private set
+    internal var handleScale = 1f
+        private set
+    internal var lastHandleUp = 0L
         private set
     var flymeHandle: RectF? = null
         private set
@@ -296,6 +317,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             box.set(saved.getParcelable("box", RectF::class.java)!!)
             normal.set(saved.getParcelable("normal", RectF::class.java)!!)
             logical.set(saved.getParcelable("logical", Rect::class.java)!!)
+            if (host.config.flyme && mode == Mode.PINNED && from == Mode.MINI) {
+                val frame = saved.getParcelable("minimizedMini", RectF::class.java)
+                if (frame == null || frame.isEmpty) positionMinimizedMini(box.centerY())
+                else minimizedMini.set(frame)
+            }
             val oldGeometry = saved.getInt("flymeGeometryVersion", 0) < 4
             if (host.config.flyme && (oldGeometry || host.wideScreen && onRight != flymeWideRight)) {
                 val g = taskGeometry(lastDirection == 2)
@@ -431,6 +457,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun reconfigure(rotated: Boolean = false) {
         if (exiting) return
+        if (mode == Mode.MINI && pinningNow) settleMiniPin()
         cancel()
         if (host.config.flyme) {
             val g = taskGeometry(lastDirection == 2)
@@ -463,6 +490,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (exiting || lastDirection == orientation) return
         lastDirection = orientation
         if ((orientation == 2) == landscape) return
+        if (mode == Mode.MINI && pinningNow) settleMiniPin()
         val previous = if (visible && host.decor.isShown) taskSnapshot(id) else null
         if (previous == null) {
             rotateTo(direction, orientation, null)
@@ -525,7 +553,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 val (top, bottom) = pinRange()
                 miniBox(right, mix(top, bottom, miniAnchor))
             } else miniBox(right, box.top)
-            Mode.PINNED -> bubbleBox(right, if (host.config.flyme) handleAnchor * host.screen.height() else box.centerY())
+            Mode.PINNED -> if (host.config.flyme && from == Mode.MINI) {
+                positionMinimizedMini()
+                pinTarget(minimizedMini.centerY())
+            } else bubbleBox(right, if (host.config.flyme) handleAnchor * host.screen.height() else box.centerY())
         }
 
     fun themeChanged() {
@@ -534,6 +565,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         host.main.removeCallbacks(hideTip)
         hint.stop()
         press.stop()
+        handleScale = 1f
         corner = 0f
         hold = 0f
         cancel()
@@ -580,10 +612,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     fun bubbleBox(onRight: Boolean, center: Float): RectF {
         val a = host.safe
         if (host.config.flyme) {
-            val w = dp(24).toFloat()
+            val mini = mode == Mode.MINI || mode == Mode.PINNED && from == Mode.MINI
+            val w = (if (mini) dp(34) - (10f * host.density).toInt() else dp(24)).toFloat()
             val h = dp(86).toFloat()
             val x = if (onRight) host.screen.width() - w else 0f
-            val y = (center - h / 2).coerceIn(a.top.toFloat(), a.bottom - h)
+            val top = center - h / 2
+            val y = if (mini) top.toInt().toFloat() else top.coerceIn(a.top.toFloat(), a.bottom - h)
             return RectF(x, y, x + w, y + h)
         }
         val d = dp(64).toFloat()
@@ -648,6 +682,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val transaction = SurfaceControl.Transaction()
         t.applyTo(transaction)
         caption.apply(transaction, t)
+        if (host.config.flyme && mode == Mode.PINNED) host.decor.handles.onPinned(leash, transaction)
         val highRate = host.config.flyme && animatingFrame
         if (highRate != rateRequested) {
             rateRequested = highRate
@@ -660,8 +695,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     private fun submit(transaction: SurfaceControl.Transaction, highRate: Boolean) {
-        // Keep the moving control bar on the same frame as the task.
-        val syncDecor = host.config.flyme && decorAlpha > 0f ||
+        // Keep the control bar and the edge handler on the same frame as the task.
+        val syncDecor = host.config.flyme && (decorAlpha > 0f || flymeHandle != null) ||
             snapshot != null || notificationOpening || host.recents.reveal(id) != 1f
         if (!syncDecor || host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) != true) {
             if (highRate) transaction.matchAnimationFrame()
@@ -683,6 +718,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         opening = false
         notificationOpening = false
         motion.stop()
+        miniSnap = null
         flymeHandle = null
         flymeExitBar = null
         flymeBarActive = false
@@ -875,25 +911,168 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         mini(true, host.safe.top.toFloat(), true)
     }
 
-    // A dragged Flyme pin is already unfocused and on top. Keep its live
-    // position and release velocity rather than starting a new pin transition.
-    fun flingMini(onRight: Boolean, top: Float, vx: Float, vy: Float) {
-        right = onRight
-        val target = miniBox(right, top)
+    internal fun settleMiniPin() {
+        val handle = RectF(settleTarget)
+        cancel()
         changed = SystemClock.uptimeMillis()
+        finishPin(handle)
+    }
+
+    internal fun pressMiniHandle(down: Boolean, time: Long) {
+        if (!down) lastHandleUp = time
+        val start = handleScale
+        val end = if (down) .9f else 1f
+        val response = (2 * PI / sqrt(250.0)).toFloat()
+        press.play(550) { seconds, last ->
+            handleScale = if (last) end else mix(start, end, spring(seconds, 1f, response))
+            host.decor.invalidate()
+        }
+    }
+
+    // A new pointer can catch the moving MINI or the handle as it slides in.
+    internal fun catchMini(onHandle: Boolean): FlymePinSnap? {
+        val snap = miniSnap ?: return null
+        val handle = enteringHandle
+        if (onHandle && handle != null) {
+            if (snap.moveHandle) {
+                settleTarget.set(handle)
+                minimizedMini.offsetTo(minimizedMini.left, box.top)
+                rememberPin(minimizedMini)
+                handleAnchor = handle.centerY() / host.screen.height()
+            }
+            settleMiniPin()
+            return null
+        }
+        cancel()
+        stableStyle()
+        render()
+        return snap
+    }
+
+    // A click and the first MOVE of a handler drag both expose the original
+    // full-size MINI. Position the surface before raising it.
+    internal fun beginMiniPull() {
+        if (minimizedMini.isEmpty) positionMinimizedMini(box.centerY())
+        cancel()
+        changed = SystemClock.uptimeMillis()
+        flymeHandle = RectF(box)
+        handleAlpha = 1f
+        settleTarget.set(box)
+        box.set(minimizedMini)
+        box.offsetTo(box.left, host.flymePinTop(box.top, box.height()))
+        mode = Mode.MINI
+        moving = true
+        pinningNow = true
+        stableStyle()
+        configure()
+        change(token) {
+            top(true)
+            focus(false)
+            order(true)
+        }
+        host.raise(this, false)
+    }
+
+    internal fun dragMiniHandle(origin: RectF, dx: Int, dy: Int) {
+        val handle = flymeHandle ?: return
+        handle.offsetTo(origin.left + dx, origin.top + dy)
+        // MiniModeHandlerWindow.e1 moves the app twice as far for the first
+        // two thirds of the handler width, then keeps a constant leading offset.
+        val lead = dp(34) * 2 / 3
+        if (abs(dx) >= lead) handleAlpha = 0f
+        box.offsetTo(
+            minimizedMini.left + dx + dx.coerceIn(-lead, lead),
+            host.flymePinTop(minimizedMini.top + dy, minimizedMini.height()),
+        )
+        render()
+    }
+
+    internal fun flingMini(snap: FlymePinSnap, vx: Float, vy: Float) {
+        moving = false
+        val handleStart = flymeHandle
+        val startAlpha = handleAlpha
+        val bounds = snap.bounds
+        right = bounds.centerX() > host.screen.centerX()
+        pinningNow = snap.minimized
+        miniSnap = snap
+        changed = SystemClock.uptimeMillis()
+        val target: RectF
+        var slide: PinSpring? = null
+        if (snap.minimized) {
+            target = RectF(bounds)
+            target.offsetTo(target.left, host.flymePinTop(target.top, target.height()))
+            minimizedMini.set(target)
+            from = Mode.MINI
+            val handle = pinTarget(target.centerY())
+            settleTarget.set(handle)
+            if (snap.moveHandle && handleStart != null) {
+                rememberPin(target)
+                flingMiniHandle(handleStart, target, vy)
+                return
+            }
+            flymeHandle = handle
+            handleAlpha = if (handleStart == null) 0f else 1f
+            if (handleStart == null) {
+                // The 34dp handler window rests 10dp beyond the display edge.
+                val offset = if (right) dp(34) else -dp(34)
+                slide = PinSpring(handle.left + offset, handle.left, 0f, .78f)
+            }
+        } else {
+            target = miniBox(right, bounds.top.toFloat())
+            right = target.centerX() > host.screen.centerX()
+            settleTarget.set(target)
+        }
         rememberPin(target)
-        settleTarget.set(target)
-        val start = RectF(box)
-        motion.play(900) { seconds, end ->
-            if (end) {
+        val damping = if (snap.minimized) 1f else .75f
+        val x = PinSpring(box.left, target.left, vx, damping)
+        val y = PinSpring(box.top, target.top, vy, damping)
+        // The springs stop independently. The animator only bounds their lifetime.
+        motion.play(1500) { seconds, end ->
+            box.offsetTo(x.at(seconds), y.at(seconds))
+            if (snap.minimized) {
+                cover = handleFade.getInterpolation((seconds / .2f).coerceAtMost(1f))
+                // MiniModeHandlerWindow shows the handle from outside the display
+                // 200 ms after starting the window fling.
+                if (slide != null && seconds >= .2f) {
+                    handleAlpha = 1f
+                    flymeHandle?.offsetTo(slide.at(seconds - .2f), settleTarget.top)
+                }
+            } else if (handleStart != null) {
+                handleAlpha = startAlpha * (1 - handleFade.getInterpolation((seconds / .05f).coerceAtMost(1f)))
+                if (seconds >= .05f) flymeHandle = null
+            }
+            if (end || x.settled && y.settled && (slide == null || slide.settled)) {
+                if (snap.minimized) return@play settleMiniPin()
+                motion.stop()
+                miniSnap = null
+                flymeHandle = null
                 settleTarget.setEmpty()
                 box.set(target)
-            } else {
-                box.offsetTo(
-                    pinSpring(start.left, target.left, vx, seconds),
-                    pinSpring(start.top, target.top, vy, seconds),
-                )
             }
+            render()
+        }
+    }
+
+    // MiniModeHandlerWindow.flingToTarget drives both surfaces from the
+    // handler's vertical spring. The app's horizontal travel stops at the edge.
+    private fun flingMiniHandle(handle: RectF, target: RectF, vy: Float) {
+        val start = RectF(box)
+        val left = handle.left
+        val top = handle.top
+        val distance = settleTarget.top - top
+        if (distance == 0f) return settleMiniPin()
+        val limit = if (host.wideScreen) 2000f else 8000f
+        val y = PinSpring(top, settleTarget.top, vy.coerceIn(-limit, limit))
+        handleAlpha = 1f
+        motion.play(1500) { seconds, end ->
+            val current = y.at(seconds)
+            if (end || y.settled) return@play settleMiniPin()
+            val progress = (current - top) / distance
+            handle.offsetTo(mix(left, settleTarget.left, progress), current)
+            box.offsetTo(
+                mix(start.left, target.left, min(1f, progress)),
+                mix(start.top, target.top, progress),
+            )
             render()
         }
     }
@@ -927,6 +1106,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     fun restore(previous: Boolean = false, wheelRight: Boolean? = null) {
         if (shellFullscreen) return
         if (mode == Mode.MINI && host.recents.leaveOverview(id)) return
+        if (host.config.flyme && previous && mode == Mode.PINNED && from == Mode.MINI) {
+            beginMiniPull()
+            flingMini(host.flymePinSnap(box), 0f, 0f)
+            return
+        }
         changed = SystemClock.uptimeMillis()
         val oldMode = mode
         mode = if (previous) from else Mode.NORMAL
@@ -964,17 +1148,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             atm.call("setFocusedTask", id)
             tip()
         }
-        val target = if (host.config.flyme && oldMode == Mode.PINNED && mode == Mode.MINI) {
-            val height = miniBox(right, box.top).height()
-            miniBox(right, box.centerY() - height / 2)
-        } else destination()
+        val target = destination()
         if (host.config.flyme && mode == Mode.MINI) rememberPin(target)
         animate(target, if (previous) 540 else 390, .95f, if (previous) .4f else .3f, fromHandle = oldMode == Mode.PINNED, leavingMini = oldMode == Mode.MINI && mode == Mode.NORMAL)
     }
 
-    fun pin(onRight: Boolean, center: Float) {
-        if (!host.config.edge && mode != Mode.PINNED) return
-        right = onRight
+    private fun pinTarget(center: Float): RectF {
         val target = bubbleBox(right, center)
         val edge = host.sidebar.handleRect
         if (!host.config.flyme && host.dockRight == right && RectF.intersects(target, edge)) {
@@ -983,15 +1162,35 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 else edge.top - dp(70)
             target.offsetTo(target.left, top)
         }
-        val others =
-            host.tasks.values.filter { it !== this && it.mode == Mode.PINNED && it.right == right }
+        val others = host.tasks.values.filter {
+            it !== this && it.right == right && (it.mode == Mode.PINNED || host.config.flyme && it.pinningNow)
+        }.map { if (it.pinningNow && host.config.flyme) it.settleTarget else it.box }
         for (i in 1..others.size) {
-            if (others.none { RectF.intersects(it.box, target) }) break
+            if (others.none { RectF.intersects(it, target) }) break
             target.offset(0f, target.height() + dp(6))
             if (target.bottom > host.safe.bottom)
                 target.offsetTo(target.left, host.safe.top.toFloat())
         }
         if (host.config.flyme) handleAnchor = target.centerY() / host.screen.height()
+        return target
+    }
+
+    private fun finishPin(target: RectF) {
+        box.set(target)
+        mode = Mode.PINNED
+        alpha = 1f
+        cover = 1f
+        render()
+        change(token) {
+            top(false)
+            order(false)
+        }
+    }
+
+    fun pin(onRight: Boolean, center: Float) {
+        if (!host.config.edge && mode != Mode.PINNED) return
+        right = onRight
+        val target = pinTarget(center)
         if (mode == Mode.PINNED) {
             animate(target, 520, .78f, .6f, 1f, .35f, pinning = true)
             return
@@ -1000,14 +1199,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         changed = SystemClock.uptimeMillis()
         change(token) { focus(false) }
         animate(target, if (from == Mode.MINI) 710 else 835, .78f, .60f, 1f, .35f, pinning = true) {
-            box.set(target)
-            mode = Mode.PINNED
-            alpha = 1f
-            render()
-            change(token) {
-                top(false)
-                order(false)
-            }
+            finishPin(target)
         }
     }
 
@@ -1191,6 +1383,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             putInt("flymeGeometryVersion", 4)
             putFloat("miniAnchor", miniAnchor)
             putFloat("handleAnchor", handleAnchor)
+            if (mode == Mode.PINNED && from == Mode.MINI && !minimizedMini.isEmpty)
+                putParcelable("minimizedMini", RectF(minimizedMini))
             putBoolean("flymePinLarge", flymePinLarge)
             putString("mode", mode.name)
             putString("from", from.name)
@@ -1246,20 +1440,27 @@ fun Windows.miniDestination(
     task: FloatingTask? = null,
 ): RectF {
     val a = safe
-    val s = if (config.flyme && task?.flymePinLarge == true) {
-        if (logical.width() > logical.height())
-            (min(screen.width(), screen.height()) - dp(24)).toFloat() / logical.width()
-        else min(screen.width(), screen.height()) * .37f / logical.width()
-    } else miniScaleFor(logical)
-    val w = logical.width() * s
-    val h = logical.height() * s
-    val margin = dp(if (config.flyme && wideScreen) 36 else if (config.flyme) 12 else 6)
-    val x = if (config.flyme) {
-        if (onRight) screen.width() - margin - w else margin.toFloat()
-    } else if (onRight) a.right - dp(6) - w else a.left + dp(6).toFloat()
-    val minTop = if (config.flyme) max(a.top.toFloat(), density * if (wideScreen) 16f else 42.67f) else a.top.toFloat()
-    val bottom = if (config.flyme) screen.height() - dp(if (wideScreen) 16 else 110) else a.bottom - dp(10)
-    val maxTop = max(minTop, (if (ime > 0) min(bottom, ime - dp(10)) else bottom) - h)
+    val w: Float
+    val h: Float
+    val x: Float
+    val minTop: Float
+    val maxTop: Float
+    if (config.flyme) {
+        val size = flymePinSize(logical, task?.flymePinLarge == true)
+        val movement = flymePinMovement(size.x, size.y)
+        w = size.x.toFloat()
+        h = size.y.toFloat()
+        x = (if (onRight) movement.right else movement.left).toFloat()
+        minTop = movement.top.toFloat()
+        maxTop = max(minTop, flymePinTop(movement.bottom.toFloat(), h))
+    } else {
+        val scale = miniScaleFor(logical)
+        w = logical.width() * scale
+        h = logical.height() * scale
+        x = if (onRight) a.right - dp(6) - w else a.left + dp(6).toFloat()
+        minTop = a.top.toFloat()
+        maxTop = max(minTop, (if (ime > 0) min(a.bottom, ime) else a.bottom) - dp(10) - h)
+    }
     val requested = top.coerceIn(minTop, maxTop)
     var y = requested
     val occupied = tasks.values
