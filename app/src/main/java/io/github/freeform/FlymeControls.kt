@@ -18,6 +18,10 @@ class FlymeControls(private val host: Windows) {
         return outline
     }
     private var target: Target? = null
+        set(value) {
+            field = value
+            host.decor.handles.pressed = value?.takeIf { it.part == Part.HANDLER }?.task
+        }
     private var velocity: VelocityTracker? = null
     private val origin = RectF()
     private val goal = RectF()

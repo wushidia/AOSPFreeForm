@@ -650,7 +650,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val crop = clientFrame?.let { Rect(it.crop) } ?: Rect(0, 0, logical.width(), logical.height())
         val w = crop.width()
         val h = crop.height()
-        val frame = visual
+        // FlymePinWindowInfo keeps the minimized task at full MINI size just
+        // outside the display. Only the handler uses the small on-screen box.
+        val parked = host.config.flyme && mode == Mode.PINNED && from == Mode.MINI
+        val frame = if (parked) minimizedMini else visual
         if (moving && host.config.flyme && mode != Mode.PINNED) {
             radius = flymeRadius(frame)
             if (mode == Mode.NORMAL && !flymeBarActive) {
@@ -695,8 +698,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                         (1 - caption.backdropAlpha),
                 200 + host.tasks.keys.indexOf(id) * 10,
                 crop,
-                radius,
-                alpha,
+                if (parked) flymeRadius(frame) else radius,
+                if (parked) 0f else alpha,
                 visible || exiting,
             )
         host.transforms[id] = t
@@ -970,8 +973,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         return snap
     }
 
-    // A click and the first MOVE of a handler drag both expose the original
-    // full-size MINI. Position the surface before raising it.
+    // A tap and the first MOVE past slop both start from the parked MINI.
     internal fun beginMiniPull() {
         if (minimizedMini.isEmpty) positionMinimizedMini(box.centerY())
         cancel()
@@ -985,13 +987,20 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         moving = true
         pinningNow = true
         stableStyle()
-        configure()
-        change(token) {
+        // Publish the off-screen transform before WM can show the task. The
+        // app may redraw after the drag or snap has already advanced.
+        host.raise(this, false)
+        val surface = leash
+        Change(token).apply {
             top(true)
             focus(false)
             order(true)
+        }.commitWithFrame { transaction ->
+            transaction.use {
+                host.transforms[id]?.takeIf { frame -> frame.sc === surface }?.applyTo(it)
+                it.apply()
+            }
         }
-        host.raise(this, false)
     }
 
     internal fun dragMiniHandle(origin: RectF, dx: Int, dy: Int) {

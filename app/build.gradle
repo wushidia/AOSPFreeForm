@@ -38,7 +38,21 @@ android {
     }
     packaging.resources.merges += 'META-INF/xposed/*'
 }
+
+// SystemUI provides CompositionSamplingListener. Its callback needs a real subclass.
+def compileStubs = tasks.register('compileStubs', JavaCompile) {
+    source = fileTree('src/stubs/java')
+    classpath = files(androidComponents.sdkComponents.bootClasspath)
+    options.release = 17
+    destinationDirectory = layout.buildDirectory.dir('stubs/classes')
+}
+def stubsJar = tasks.register('stubsJar', Jar) {
+    from compileStubs.flatMap { it.destinationDirectory }
+    destinationDirectory = layout.buildDirectory.dir('stubs')
+    archiveFileName = 'stubs.jar'
+}
 dependencies {
+    compileOnly files(stubsJar)
     compileOnly 'io.github.libxposed:api:102.0.0'
     implementation 'io.github.libxposed:service:102.0.0'
     implementation platform('androidx.compose:compose-bom:2026.11.01')
