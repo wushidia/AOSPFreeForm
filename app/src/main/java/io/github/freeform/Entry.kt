@@ -461,6 +461,67 @@ class Entry : XposedModule() {
         installFlymeCornerInput(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
         installImeBounds(wm)
+        // A task that previously entered freeform can retain mAlwaysOnTop=ON in its
+        // requested override configuration after leaving freeform or entering split.
+        // Android 17's RecentTasks.isVisibleRecentTask hides any mode=6 task with
+        // isAlwaysOnTopWhenVisible()==true, and WM stacks it above SplitRoot when
+        // evicted to fullscreen. Clear the stale flag when the task is fullscreen or
+        // placed inside a split stage (leaving freeform, PiP, and Bubbles untouched).
+        runCatching {
+            val taskCls = loader.loadClass("com.android.server.wm.Task")
+            val ccCls = loader.loadClass("com.android.server.wm.ConfigurationContainer")
+            fun isSplitStage(task: Any): Boolean {
+                val parent = task.call("getParent")?.call("asTask") ?: return false
+                if (parent.call("getWindowingMode") != 6) return false
+                if (parent.field("mCreatedByOrganizer") != true) return false
+                val root = parent.call("getParent")?.call("asTask") ?: return false
+                return root.call("getWindowingMode") == 1 &&
+                    root.field("mCreatedByOrganizer") == true
+            }
+            fun clearStaleAlwaysOnTop(task: Any) {
+                if (!prefs.getBoolean("enabled", true)) return
+                if (task.call("isAttached") != true) return
+                if (task.call("getDisplayId") != 0) return
+                if (task.call("getActivityType") != 1) return
+                if (task.call("isLeafTask") != true) return
+                val mode = task.call("getWindowingMode") as? Int ?: return
+                val shouldClear =
+                    (mode == 1 && task.call("getParent")?.call("asTask") == null) ||
+                        (mode == 6 && isSplitStage(task))
+                if (!shouldClear) return
+                val req =
+                    Configuration(task.call("getRequestedOverrideConfiguration") as Configuration)
+                val wc = req.field("windowConfiguration") ?: return
+                if (wc.call("isAlwaysOnTop") == true) {
+                    wc.call("unsetAlwaysOnTop")
+                    task.call("onRequestedOverrideConfigurationChanged", req)
+                    Log.i(
+                        TAG,
+                        "cleared stale alwaysOnTop task=${task.field("mTaskId")} mode=$mode",
+                    )
+                }
+            }
+            hook(taskCls.getDeclaredMethod("onParentChanged", ccCls, ccCls)).intercept { chain ->
+                val result = chain.proceed()
+                runCatching { clearStaleAlwaysOnTop(chain.thisObject!!) }
+                result
+            }
+            // Also keep any already-poisoned split task visible in Recents immediately.
+            val recentCls = loader.loadClass("com.android.server.wm.RecentTasks")
+            hook(recentCls.getDeclaredMethod("isVisibleRecentTask", taskCls)).intercept { chain ->
+                val res = chain.proceed()
+                if (res == true || !prefs.getBoolean("enabled", true)) return@intercept res
+                val task = chain.getArg(0)!!
+                if (
+                    task.call("getDisplayId") == 0 &&
+                        task.call("getActivityType") == 1 &&
+                        task.call("getWindowingMode") == 6 &&
+                        task.call("isAlwaysOnTopWhenVisible") == true &&
+                        task.call("isForceExcludedFromRecents") != true &&
+                        isSplitStage(task)
+                ) true else res
+            }
+        }.onFailure { Log.w(TAG, "stale alwaysOnTop guard failed", it) }
         // BackNavigationController cancels a pending outside tap when it takes the
         // gesture. AOSP normally defers only taps *into* a freeform task.
         hook(wm.declaredMethods.first { it.name == "shouldDelayTouchOutside" }).intercept { chain ->
