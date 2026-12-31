@@ -152,6 +152,46 @@ class Entry : XposedModule() {
                 chain.proceed()
             }
         }
+        // Work around an Android 17 StageCoordinator bug where the follow-up evict
+        // transition (TRANSIT_FIRST_CUSTOM + 26) reparents the old split pair out
+        // and lets WM flip SplitRoot to TO_BACK, hiding the newly launched split pair.
+        runCatching {
+            loader.loadClass(prefix + "transition.Transitions").getDeclaredMethod(
+                "startTransition",
+                Int::class.javaPrimitiveType,
+                Class.forName("android.window.WindowContainerTransaction"),
+                loader.loadClass(prefix + "transition.Transitions\$TransitionHandler"),
+            )
+        }.getOrNull()?.let { startTransition ->
+            hook(startTransition).intercept { chain ->
+                val type = chain.getArg(0) as Int
+                val wct = chain.getArg(1)
+                val handler = chain.getArg(2)
+                if (
+                    windows.config.enabled &&
+                        type == 1026 &&
+                        wct != null &&
+                        handler?.javaClass?.name == prefix + "splitscreen.StageCoordinator"
+                ) {
+                    runCatching {
+                        val mainCount =
+                            (handler.field("mMainStage")?.field("mChildrenTaskInfo")
+                                    as? android.util.SparseArray<*>)
+                                ?.size() ?: 0
+                        val sideCount =
+                            (handler.field("mSideStage")?.field("mChildrenTaskInfo")
+                                    as? android.util.SparseArray<*>)
+                                ?.size() ?: 0
+                        val rootToken = handler.field("mRootTaskToken")
+                        if (mainCount >= 2 && sideCount >= 2 && rootToken != null) {
+                            wct.call("reorder", rootToken, true)
+                            Log.i(TAG, "guard split evict transition main=$mainCount side=$sideCount")
+                        }
+                    }.onFailure { Log.w(TAG, "split evict guard failed", it) }
+                }
+                chain.proceed()
+            }
+        }
         val listener = loader.loadClass(prefix + "freeform.FreeformTaskListener")
         for (method in listener.declaredMethods) when (method.name) {
             "onTaskAppeared" ->
