@@ -279,7 +279,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
 
     fun begin(mini: Boolean, saved: Bundle?, source: Launch?) {
-        flymeWideRight = saved?.getBoolean("flymeWideRight") ?: (source?.wheelRight == true)
+        val onRight = saved?.getBoolean("flymeWideRight") ?: (source?.wheelRight == true)
+        flymeWideRight = onRight && host.config.flymeRightWindow
         if (shareEntry != null && info.baseActivity == shareEntry)
             host.relays[id] = Relay(shareEntry, caption)
         else if (temporary && info.field("isTopActivityTransparent") == true)
@@ -295,12 +296,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             box.set(saved.getParcelable("box", RectF::class.java)!!)
             normal.set(saved.getParcelable("normal", RectF::class.java)!!)
             logical.set(saved.getParcelable("logical", Rect::class.java)!!)
-            if (host.config.flyme && saved.getInt("flymeGeometryVersion", 0) < 4) {
+            val oldGeometry = saved.getInt("flymeGeometryVersion", 0) < 4
+            if (host.config.flyme && (oldGeometry || host.wideScreen && onRight != flymeWideRight)) {
                 val g = taskGeometry(lastDirection == 2)
                 logical.set(g.logical)
                 normal.set(g.visible)
                 syncBounds()
-                box.set(destination())
+                if (oldGeometry || mode == Mode.NORMAL) box.set(destination())
             }
             configure()
         } else {
@@ -412,6 +414,19 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             focus(this@FloatingTask.mode == Mode.NORMAL)
         }
         publishImeBounds()
+    }
+
+    internal fun disableFlymeRightWindow() {
+        if (!flymeWideRight || exiting) return
+        flymeWideRight = false
+        if (!host.config.flyme || !host.wideScreen) return
+        // MINI and the edge handle keep their own positions until restored to NORMAL.
+        normal.set(taskGeometry(landscape).visible)
+        syncBounds()
+        if (mode == Mode.NORMAL && !pinningNow) {
+            configure()
+            animate(normal)
+        }
     }
 
     fun reconfigure(rotated: Boolean = false) {
@@ -925,7 +940,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 else -> null
             }
             if (side != null) {
-                flymeWideRight = side
+                flymeWideRight = side && host.config.flymeRightWindow
                 normal.set(taskGeometry(landscape).visible)
                 syncBounds()
             }

@@ -33,7 +33,7 @@ internal fun Intent.flymeSpecialSize(): Boolean {
 internal fun Windows.flymeGeometry(landscape: Boolean, screenRatio: Boolean = false,
                                    specialSize: Boolean = false,
                                    size: Int = config.flymeSize, onRight: Boolean = false): FlymeGeometry {
-    val mirror = wideScreen && onRight
+    val mirror = wideScreen && config.flymeRightWindow && onRight
     return flymeGeometry(
         landscape, screen.width(), screen.height(), density,
         if (mirror) flymeCutoutInsets.right else flymeCutoutInsets.left,

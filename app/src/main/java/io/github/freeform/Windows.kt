@@ -261,6 +261,8 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         val before = config
         config = Config.load(prefs)
         if (!before.enabled && config.enabled) enableMultiWindow()
+        if (before.flymeRightWindow && !config.flymeRightWindow)
+            tasks.values.forEach { it.disableFlymeRightWindow() }
         if (
             before.enabled != config.enabled ||
                 before.theme != config.theme ||

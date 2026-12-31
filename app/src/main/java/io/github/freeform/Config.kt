@@ -42,6 +42,7 @@ data class Config(
     val flymePortraitNotification: Boolean = false,
     val flymeLandscapeNotification: Boolean = true,
     val flymeMultiRing: Boolean = false,
+    val flymeRightWindow: Boolean = true,
 ) {
     val flyme get() = theme == "flyme"
 
@@ -50,6 +51,7 @@ data class Config(
             .putString("theme", theme)
             .putBoolean("flymeCorners", flymeCorners)
             .putBoolean("flymeMultiRing", flymeMultiRing)
+            .putBoolean("flymeRightWindow", flymeRightWindow)
             .putBoolean("flymeWheelHaptics", flymeWheelHaptics)
             .putBoolean("flymeWheelDismissOnRelease", flymeWheelDismissOnRelease)
             .putBoolean("flymeFullscreenDirect", flymeFullscreenDirect)
@@ -113,6 +115,7 @@ data class Config(
                 p.getBoolean("flymePortraitNotification", false),
                 p.getBoolean("flymeLandscapeNotification", true),
                 p.getBoolean("flymeMultiRing", false),
+                p.getBoolean("flymeRightWindow", true),
             )
     }
 }

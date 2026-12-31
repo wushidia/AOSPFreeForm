@@ -138,6 +138,7 @@ fun FlymeModulePage(config: Config, edit: (Config) -> Unit) {
                     toggle("松手未选择时关闭轮盘", "未选中应用或更多应用入口时收起", current.flymeWheelDismissOnRelease) { update(current.copy(flymeWheelDismissOnRelease = it)) }
                     toggle("全屏直接呼出轮盘", "全屏播放等沉浸场景下无需再次滑动确认", current.flymeFullscreenDirect) { update(current.copy(flymeFullscreenDirect = it)) }
                     section("窗口")
+                    toggle("横屏右侧小窗", "关闭后，横屏小窗和“更多应用”固定在左侧", current.flymeRightWindow) { update(current.copy(flymeRightWindow = it)) }
                     toggle("关闭小窗时结束任务", "关闭后从最近任务移除", current.flymeRemoveOnClose) { update(current.copy(flymeRemoveOnClose = it)) }
                     section("显示大小")
                     fun slider(title: String, range: IntRange, value: Int, save: (Int) -> Unit) {
