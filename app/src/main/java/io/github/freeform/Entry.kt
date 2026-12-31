@@ -461,12 +461,13 @@ class Entry : XposedModule() {
         installFlymeCornerInput(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
         installImeBounds(wm)
-        // A task that previously entered freeform can retain mAlwaysOnTop=ON in its
-        // requested override configuration after leaving freeform or entering split.
-        // Android 17's RecentTasks.isVisibleRecentTask hides any mode=6 task with
-        // isAlwaysOnTopWhenVisible()==true, and WM stacks it above SplitRoot when
-        // evicted to fullscreen. Clear the stale flag when the task is fullscreen or
-        // placed inside a split stage (leaving freeform, PiP, and Bubbles untouched).
+        // WindowConfiguration.isAlwaysOnTop() returns false when windowingMode is
+        // UNDEFINED(0) or FULLSCREEN(1), even if mAlwaysOnTop is still ON(1).
+        // When a task leaves freeform, WCT applies windowingMode first, causing
+        // Task.setAlwaysOnTop(false) to return early and leave mAlwaysOnTop=ON
+        // dormant in mRequestedOverrideConfiguration. Entering split (mode=6)
+        // later re-activates it: RecentTasks.isVisibleRecentTask hides the task,
+        // and ShellRecents reorders it ahead of SplitRoot (detaching Recents pills).
         runCatching {
             val taskCls = loader.loadClass("com.android.server.wm.Task")
             val ccCls = loader.loadClass("com.android.server.wm.ConfigurationContainer")
@@ -477,6 +478,20 @@ class Entry : XposedModule() {
                 val root = parent.call("getParent")?.call("asTask") ?: return false
                 return root.call("getWindowingMode") == 1 &&
                     root.field("mCreatedByOrganizer") == true
+            }
+            fun unsetDormantAlwaysOnTop(task: Any, reason: String) {
+                val reqObj = task.call("getRequestedOverrideConfiguration") as? Configuration ?: return
+                val reqWc = reqObj.field("windowConfiguration") ?: return
+                // WindowConfiguration.ALWAYS_ON_TOP_ON == 1
+                if (reqWc.field("mAlwaysOnTop") != 1) return
+                val req = Configuration(reqObj)
+                val wc = req.field("windowConfiguration") ?: return
+                wc.call("unsetAlwaysOnTop")
+                task.call("onRequestedOverrideConfigurationChanged", req)
+                Log.i(
+                    TAG,
+                    "cleared stale alwaysOnTop ($reason) task=${task.field("mTaskId")} mode=${task.call("getWindowingMode")}",
+                )
             }
             fun clearStaleAlwaysOnTop(task: Any) {
                 if (!prefs.getBoolean("enabled", true)) return
@@ -489,17 +504,7 @@ class Entry : XposedModule() {
                 val shouldClear =
                     (mode == 1 && task.call("getParent")?.call("asTask") == null) || inSplit
                 if (!shouldClear) return
-                val req =
-                    Configuration(task.call("getRequestedOverrideConfiguration") as Configuration)
-                val wc = req.field("windowConfiguration") ?: return
-                if (wc.call("isAlwaysOnTop") == true) {
-                    wc.call("unsetAlwaysOnTop")
-                    task.call("onRequestedOverrideConfigurationChanged", req)
-                    Log.i(
-                        TAG,
-                        "cleared stale alwaysOnTop task=${task.field("mTaskId")} mode=$mode split=$inSplit",
-                    )
-                }
+                unsetDormantAlwaysOnTop(task, if (inSplit) "split" else "fullscreen")
             }
             hook(taskCls.getDeclaredMethod("onParentChanged", ccCls, ccCls)).intercept { chain ->
                 val result = chain.proceed()
@@ -515,23 +520,28 @@ class Entry : XposedModule() {
             ).intercept { chain ->
                 val alwaysOnTop = chain.getArg(0) == true
                 val task = chain.thisObject!!
-                if (alwaysOnTop && prefs.getBoolean("enabled", true)) {
-                    val blocked =
+                if (prefs.getBoolean("enabled", true)) {
+                    val isStandardLeaf =
                         runCatching {
                             task.call("isAttached") == true &&
                                 task.call("getDisplayId") == 0 &&
                                 task.call("getActivityType") == 1 &&
-                                task.call("isLeafTask") == true &&
-                                isSplitStage(task)
+                                task.call("isLeafTask") == true
                         }.onFailure {
-                            Log.w(TAG, "split alwaysOnTop check failed", it)
+                            Log.w(TAG, "alwaysOnTop task check failed", it)
                         }.getOrDefault(false)
-                    if (blocked) {
-                        Log.i(
-                            TAG,
-                            "blocked alwaysOnTop on split task=${task.field("mTaskId")} mode=${task.call("getWindowingMode")}",
-                        )
-                        return@intercept null
+                    if (isStandardLeaf) {
+                        if (alwaysOnTop && isSplitStage(task)) {
+                            Log.i(
+                                TAG,
+                                "blocked alwaysOnTop on split task=${task.field("mTaskId")} mode=${task.call("getWindowingMode")}",
+                            )
+                            return@intercept null
+                        }
+                        if (!alwaysOnTop && task.call("getWindowingMode") != FREEFORM) {
+                            runCatching { unsetDormantAlwaysOnTop(task, "setFalse") }
+                                .onFailure { Log.w(TAG, "unsetDormantAlwaysOnTop failed", it) }
+                        }
                     }
                 }
                 chain.proceed()
