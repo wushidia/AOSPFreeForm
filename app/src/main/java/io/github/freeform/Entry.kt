@@ -485,9 +485,9 @@ class Entry : XposedModule() {
                 if (task.call("getActivityType") != 1) return
                 if (task.call("isLeafTask") != true) return
                 val mode = task.call("getWindowingMode") as? Int ?: return
+                val inSplit = isSplitStage(task)
                 val shouldClear =
-                    (mode == 1 && task.call("getParent")?.call("asTask") == null) ||
-                        (mode == 6 && isSplitStage(task))
+                    (mode == 1 && task.call("getParent")?.call("asTask") == null) || inSplit
                 if (!shouldClear) return
                 val req =
                     Configuration(task.call("getRequestedOverrideConfiguration") as Configuration)
@@ -497,14 +497,44 @@ class Entry : XposedModule() {
                     task.call("onRequestedOverrideConfigurationChanged", req)
                     Log.i(
                         TAG,
-                        "cleared stale alwaysOnTop task=${task.field("mTaskId")} mode=$mode",
+                        "cleared stale alwaysOnTop task=${task.field("mTaskId")} mode=$mode split=$inSplit",
                     )
                 }
             }
             hook(taskCls.getDeclaredMethod("onParentChanged", ccCls, ccCls)).intercept { chain ->
                 val result = chain.proceed()
                 runCatching { clearStaleAlwaysOnTop(chain.thisObject!!) }
+                    .onFailure { Log.w(TAG, "clearStaleAlwaysOnTop failed", it) }
                 result
+            }
+            hook(
+                taskCls.getDeclaredMethod(
+                    "setAlwaysOnTop",
+                    Boolean::class.javaPrimitiveType,
+                )
+            ).intercept { chain ->
+                val alwaysOnTop = chain.getArg(0) == true
+                val task = chain.thisObject!!
+                if (alwaysOnTop && prefs.getBoolean("enabled", true)) {
+                    val blocked =
+                        runCatching {
+                            task.call("isAttached") == true &&
+                                task.call("getDisplayId") == 0 &&
+                                task.call("getActivityType") == 1 &&
+                                task.call("isLeafTask") == true &&
+                                isSplitStage(task)
+                        }.onFailure {
+                            Log.w(TAG, "split alwaysOnTop check failed", it)
+                        }.getOrDefault(false)
+                    if (blocked) {
+                        Log.i(
+                            TAG,
+                            "blocked alwaysOnTop on split task=${task.field("mTaskId")} mode=${task.call("getWindowingMode")}",
+                        )
+                        return@intercept null
+                    }
+                }
+                chain.proceed()
             }
             // Also keep any already-poisoned split task visible in Recents immediately.
             val recentCls = loader.loadClass("com.android.server.wm.RecentTasks")
