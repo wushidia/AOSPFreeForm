@@ -1,6 +1,5 @@
 package io.github.freeform
 
-import android.content.ComponentName
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -28,7 +27,11 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
     val nav = Type.navigationBars()
     val caption = Type.captionBar()
     val ids = listOf(status, nav, caption).associateWith { source.call("createId", null, 0, it) }
-    val wechatHome = ComponentName("com.tencent.mm", "com.tencent.mm.ui.LauncherUI")
+    val systemBars = loader.loadClass("com.android.internal.policy.SystemBarUtils")
+    val decorInfo = loader.loadClass("com.android.server.wm.DisplayPolicy\$DecorInsets\$Info")
+    val nonDecor = decorInfo.declaredFields.first {
+        it.name == "mNonDecorInsets" || it.name == "mOverrideNonDecorInsets"
+    }.apply { isAccessible = true }
 
     fun floating(target: Any?): Any? {
         val task = target?.call("getTask") ?: return null
@@ -40,9 +43,47 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         }
     }
 
+    fun statusHeight(display: Any, rotation: Int): Int {
+        val context = display.call("getDisplayPolicy")!!.call("getSystemUiContext")
+        return systemBars.call("getStatusBarHeightForRotation", context, rotation) as Int
+    }
+
+    // FlymeFloatWindowInfo.initForPortWindow. Shell requests the content size.
+    // Expand only the resolved task frame, leaving the request intact for the
+    // next layout. TaskInfo carries the same app bounds back to the leash.
+    val taskClass = loader.loadClass("com.android.server.wm.Task")
+    val fragment = loader.loadClass("com.android.server.wm.TaskFragment")
+    hook(fragment.getDeclaredMethod("resolveOverrideConfiguration", Configuration::class.java))
+        .intercept { chain ->
+            val result = chain.proceed()
+            val task = chain.thisObject!!
+            if (!taskClass.isInstance(task) || floating(task) == null ||
+                prefs.getString("theme", "original") != "flyme") return@intercept result
+            val config = task.call("getResolvedOverrideConfiguration") as Configuration
+            val win = config.field("windowConfiguration")!!
+            val bounds = win.call("getBounds") as Rect
+            if (bounds.isEmpty || bounds.width() > bounds.height()) return@intercept result
+            val display = task.call("getDisplayContent") ?: return@intercept result
+            val area = display.call("getBounds") as Rect
+            val w = minOf(area.width(), area.height())
+            val h = maxOf(area.width(), area.height())
+            if (bounds.width() != w) return@intercept result
+            val screenRatio = bounds.height() == h
+            if (!screenRatio && bounds.height() != flymeLogical(false, w, h, false, false).height() &&
+                bounds.height() != flymeLogical(false, w, h, false, true).height()) return@intercept result
+            val policy = display.call("getDisplayPolicy")!!
+            val decor = policy.call("getDecorInsetsInfo", 0, w, h)
+            val bottom = (nonDecor.get(decor) as Rect).bottom
+            val top = if (screenRatio) 0 else statusHeight(display, 0)
+            if (!screenRatio) bounds.bottom += top + bottom
+            win.call("setAppBounds", Rect(bounds.left, bounds.top + top, bounds.right, bounds.bottom - bottom))
+            result
+        }
+
     // FlymeMiniWindowControllerImpl maps both frames even while the IME is
     // hidden. A reversed animation can reuse either frame before the next layout.
-    fun localIme(out: Any, task: Any, display: Any, bounds: Rect, density: Float, flyme: Boolean) {
+    fun localIme(out: Any, task: Any, display: Any, bounds: Rect, density: Float, flyme: Boolean,
+                 client: FlymeFrame?) {
         val ime = out.call("peekSource", imeId) ?: return
         // Keep the existing policy for Mini and Pin while they yield focus.
         val normal = task.field("mIsFocusable") == true
@@ -53,13 +94,13 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         val area = display.call("getBounds") as Rect
         // The first layout can precede Shell's task callback.
         val current = if (normal) imeBounds(task, flyme, area, bounds) else null
-        val window = current ?: if (flyme) {
+        val window = current ?: if (client != null) {
             val geometry = flymeGeometry(bounds.width() > bounds.height(), area.width(), area.height(), density,
-                screenRatio = bounds.width() == area.height() && bounds.height() == area.width() ||
-                    bounds.width() == area.width() && bounds.height() == area.height(),
+                screenRatio = client.crop.top == 0 && (bounds.width() == area.height() && bounds.height() == area.width() ||
+                    bounds.width() == area.width() && bounds.height() == area.height()),
                 size = prefs.getInt("flymeSize", FLYME_DEFAULT_SIZE),
-                specialSize = bounds.height() == (bounds.width() / .45f).roundToInt())
-            ImeBounds(geometry.visible.bottom, geometry.scale)
+                specialSize = client.crop.height() == (bounds.width() / .45f).roundToInt(), frame = client)
+            client.imeBounds(geometry.visible, geometry.scale)
         } else ImeBounds(0f, 1f)
         val adjusted = copySource.newInstance(ime)
         if (frame != null) adjusted.call("setFrame", window.local(bounds, frame))
@@ -67,41 +108,47 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         out.call("addSource", adjusted)
     }
 
-    fun localInsets(task: Any, target: Any?, original: Any, activity: Any?): Any {
+    fun localInsets(task: Any, target: Any?, original: Any): Any {
         val out = newState.newInstance()
         copyTypes.invoke(out, original, Type.ime())
         out.call("setDisplayCutout", noCutout)
         val bounds = task.call("getBounds") as Rect
         val display = task.call("getDisplayContent")!!
         val density = (display.call("getConfiguration") as Configuration).densityDpi / 160f
-        val space = bounds.captionHeight(density)
         val flyme = prefs.getString("theme", "original") == "flyme"
-        localIme(out, task, display, bounds, density, flyme)
-        if (target?.call("isRequestedVisible", localBarTypes) == false) return out
-        // With a zero top inset LauncherUI still offsets its scrolling header by
-        // the display status bar height. Align the overlaid toolbar with it.
-        val above = when {
-            !flyme -> space * 26 / 42
-            activity?.field("mActivityComponent") == wechatHome -> {
-                val bar = display.field("mDisplayPolicy")!!.field("mStatusBar")
-                val frame = bar?.field("mWindowFrames")?.field("mFrame") as Rect?
-                frame?.height() ?: 0
-            }
-            else -> 0
-        }
+        val client = if (flyme) (task.call("getConfiguration") as Configuration).flymeFrame() else null
+        localIme(out, task, display, bounds, density, flyme, client)
         fun add(type: Int, y: Int, bottom: Int) {
             val bar = out.call("getOrCreateSource", ids[type], type)!!
             bar.call("setFrame", bounds.left, y, bounds.right, bottom)
-            bar.call("setVisible", true)
+            bar.call("setVisible", bottom > y)
+            if (flyme) bar.call("setVisibleFrame", bar.call("getFrame"))
             bar.call("updateSideHint", bounds)
         }
+        if (flyme) {
+            out.call("setDisplayFrame", bounds)
+            val area = display.call("getBounds") as Rect
+            val landscape = bounds.width() > bounds.height()
+            val top = when {
+                !landscape -> client?.crop?.top?.takeIf { it > 0 } ?: statusHeight(display, 0)
+                bounds.width() == maxOf(area.width(), area.height()) &&
+                    bounds.height() == minOf(area.width(), area.height()) -> 0
+                else -> statusHeight(display, 1)
+            }
+            add(status, bounds.top, bounds.top + top)
+            add(nav, bounds.top + (client?.crop?.bottom ?: bounds.height()), bounds.bottom)
+            return out
+        }
+        if (target?.call("isRequestedVisible", localBarTypes) == false) return out
+        val space = bounds.captionHeight(density)
+        val above = space * 26 / 42
         // Caption insets apply even outside the caption frame. A fitted dialog
         // already occupies the area between the status and navigation bars.
         val attrs = target?.field("mAttrs") as LayoutParams?
         if (attrs == null || (attrs.fitInsetsTypes == 0 && attrs.call("isFullscreen") == true))
             add(caption, bounds.top, bounds.top + above)
         add(status, bounds.top, bounds.top + above)
-        if (!flyme) add(nav, bounds.bottom - (space - above), bounds.bottom)
+        add(nav, bounds.bottom - (space - above), bounds.bottom)
         return out
     }
 
@@ -114,7 +161,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
             val result = chain.proceed()!!
             val target = chain.getArg(0)!!
             val task = floating(target) ?: return@intercept result
-            localInsets(task, target, result, target.field("mActivityRecord"))
+            localInsets(task, target, result)
         }
     hook(policy.declaredMethods.first { it.name == "getInsetsForWindowMetrics" }).intercept { chain
         ->
@@ -122,7 +169,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         val token = chain.getArg(0)?.call("asActivityRecord")
         val task = floating(token) ?: return@intercept result
         val out = chain.getArg(1)!!
-        out.call("set", localInsets(task, token?.call("findMainWindow"), out, token))
+        out.call("set", localInsets(task, token?.call("findMainWindow"), out))
         result
     }
     // A local visibility change need not move either physical system bar.

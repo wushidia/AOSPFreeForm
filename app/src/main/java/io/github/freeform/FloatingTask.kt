@@ -1,6 +1,7 @@
 package io.github.freeform
 
 import android.app.ActivityManager.RunningTaskInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.RectF
@@ -52,15 +53,32 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         private set
     var flymeWideRight = false
         private set
+    private var flymeFrame: FlymeFrame? = null
+    // An orientation change can deliver TaskInfo after the first animation frame.
+    internal val clientFrame
+        get() = flymeFrame?.takeIf {
+            host.config.flyme && !expanding && it.crop.width() == logical.width() &&
+                (it.crop.height() == logical.height() || it.height == logical.height())
+        }
+    internal val visibleFrame
+        get() = clientFrame?.crop ?: logical
+
+    internal fun updateFrame() {
+        val frame = if (host.config.flyme) (info.field("configuration") as Configuration).flymeFrame() else null
+        if (frame == flymeFrame) return
+        flymeFrame = frame
+        if (!logical.isEmpty && !expanding) publishImeBounds()
+    }
+
     private fun taskGeometry(landscape: Boolean, size: Int = host.config.flymeSize) = host.flymeGeometry(
         landscape, (info.field("topActivityInfo") as? android.content.pm.ActivityInfo).flymeScreenRatio(),
-        info.baseIntent.flymeSpecialSize(), size, onRight = flymeWideRight,
+        info.baseIntent.flymeSpecialSize(), size, onRight = flymeWideRight, frame = flymeFrame,
     )
 
     fun flymeResizeFrame(size: Int) = taskGeometry(landscape, size).visible
 
     private fun pinRange(): Pair<Float, Float> {
-        val size = host.flymePinSize(logical, flymePinLarge)
+        val size = host.flymePinSize(visibleFrame, flymePinLarge)
         val movement = host.flymePinMovement(size.x, size.y)
         return movement.top.toFloat() to movement.bottom.toFloat()
     }
@@ -72,7 +90,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private val minimizedMini = RectF()
 
     private fun positionMinimizedMini(center: Float? = null) {
-        val size = host.flymePinSize(logical, flymePinLarge)
+        val size = host.flymePinSize(visibleFrame, flymePinLarge)
         val movement = host.flymePinMovement(size.x, size.y)
         val left = if (right) host.screen.width() else -size.x
         val top = center?.let { it - size.y / 2f }
@@ -126,7 +144,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     var alpha = 1f
     val box = RectF()
     val normal = RectF()
-    // The client lays out across the entire frame, including its local bar insets.
+    // Requested task bounds. Flyme adds the clipped system bars during layout.
     val logical = Rect()
     private val captionHeight
         get() = if (expanding) 0 else logical.captionHeight(host.density)
@@ -300,6 +318,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
 
     fun begin(mini: Boolean, saved: Bundle?, source: Launch?) {
+        updateFrame()
         val onRight = saved?.getBoolean("flymeWideRight") ?: (source?.wheelRight == true)
         flymeWideRight = onRight && host.config.flymeRightWindow
         if (shareEntry != null && info.baseActivity == shareEntry)
@@ -365,7 +384,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             if (source?.origin != Origin.HOT) configure()
         }
         stableStyle()
-        if (host.config.flyme) Log.i(TAG, "Flyme geometry $id logical=$logical normal=$normal scale=$scale")
+        if (host.config.flyme) Log.i(TAG, "Flyme geometry $id logical=$logical client=$clientFrame normal=$normal scale=$scale")
         if (saved == null) {
             val target = RectF(box)
             if (source?.origin == Origin.HOT) {
@@ -491,7 +510,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         lastDirection = orientation
         if ((orientation == 2) == landscape) return
         if (mode == Mode.MINI && pinningNow) settleMiniPin()
-        val previous = if (visible && host.decor.isShown) taskSnapshot(id) else null
+        val previous = if (visible && host.decor.isShown) visibleSnapshot() else null
         if (previous == null) {
             rotateTo(direction, orientation, null)
             return
@@ -607,7 +626,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         )
     }
 
-    fun miniBox(onRight: Boolean, top: Float) = host.miniDestination(logical, onRight, top, this)
+    fun miniBox(onRight: Boolean, top: Float) = host.miniDestination(visibleFrame, onRight, top, this)
 
     fun bubbleBox(onRight: Boolean, center: Float): RectF {
         val a = host.safe
@@ -628,8 +647,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun render() {
         if (shellFullscreen || !leash.isValid || host.tasks[id] !== this) return
-        val w = logical.width()
-        val h = logical.height()
+        val crop = clientFrame?.let { Rect(it.crop) } ?: Rect(0, 0, logical.width(), logical.height())
+        val w = crop.width()
+        val h = crop.height()
         val frame = visual
         if (moving && host.config.flyme && mode != Mode.PINNED) {
             radius = flymeRadius(frame)
@@ -642,7 +662,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val sy = frame.height() / h
         // The app has already laid out for the destination. Reveal it without stretching.
         val zoom = max(sx, sy)
-        val crop = Rect(0, 0, w, h)
         val cropToFrame = expanding || notificationOpening
         if (host.config.flyme && expanding) {
             val visibleWidth = (box.width() / zoom).roundToInt().coerceIn(1, w)
@@ -657,13 +676,15 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 ((h - box.height() / zoom) / 2).roundToInt(),
             )
         }
+        val scaleX = if (cropToFrame) zoom else sx
+        val scaleY = if (cropToFrame) zoom else sy
         val t =
             Transform(
                 leash,
-                frame.left - crop.left * zoom,
-                frame.top - crop.top * zoom,
-                if (cropToFrame) zoom else sx,
-                if (cropToFrame) zoom else sy,
+                frame.left - crop.left * scaleX,
+                frame.top - crop.top * scaleY,
+                scaleX,
+                scaleY,
                 if (host.relays.containsKey(id)) 0f
                 else
                     dp(60) *

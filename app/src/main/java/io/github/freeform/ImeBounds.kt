@@ -19,6 +19,8 @@ internal const val MIN_IME_SCALE = .82f
 internal fun FloatingTask.publishImeBounds() {
     if (mode != Mode.NORMAL || exiting || normal.isEmpty || logical.isEmpty) return
     val flyme = host.config.flyme
+    val client = clientFrame
+    val scale = normal.width() / logical.width()
     // Hyper can avoid the keyboard up to this point by moving and scaling.
     // Only the part still covered at minimum scale belongs to the client.
     val minimumHeight = normal.height() * MIN_IME_SCALE
@@ -28,9 +30,10 @@ internal fun FloatingTask.publishImeBounds() {
         putExtra("task", id)
         putExtra("flyme", flyme)
         putExtra("displayHeight", host.screen.height())
-        putExtra("clientHeight", logical.height())
-        putExtra("bottom", if (flyme) normal.bottom else host.safe.top + minimumHeight)
-        putExtra("scale", if (flyme) normal.width() / logical.width() else minimumHeight / logical.height())
+        putExtra("clientHeight", client?.height ?: logical.height())
+        putExtra("bottom", if (flyme) client?.imeBounds(normal, scale)?.bottom ?: normal.bottom
+            else host.safe.top + minimumHeight)
+        putExtra("scale", if (flyme) scale else minimumHeight / logical.height())
     }
     host.app.sendBroadcast(intent, "android.permission.STATUS_BAR_SERVICE",
         BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle())

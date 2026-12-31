@@ -269,7 +269,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
     fun background(task: FloatingTask) {
         // Publish through WM before the exit hides the task. Quickstep enables
         // its screenshot action from the actual snapshot, not our overlay.
-        val snapshot = taskSnapshot(task.id, updateCache = true) ?: return
+        val snapshot = task.visibleSnapshot(updateCache = true) ?: return
         if (!connected) return
         val thumb =
             if (snapshot.width <= 576) snapshot
@@ -283,7 +283,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         signal("background", task.id) {
             putExtra("frame", thumb)
             putExtra("token", task.token as Parcelable)
-            putExtra("ratio", task.logical.width().toFloat() / task.logical.height())
+            putExtra("ratio", task.visibleFrame.width().toFloat() / task.visibleFrame.height())
         }
     }
 
@@ -506,11 +506,11 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                     waiting = false
                     return
                 }
-                val frame = taskSnapshot(task.id, updateCache = true)
+                val frame = task.visibleSnapshot(updateCache = true)
                 if (
                     frame != null &&
-                        frame.width == task.logical.width() &&
-                        frame.height == task.logical.height()
+                        frame.width == task.visibleFrame.width() &&
+                        frame.height == task.visibleFrame.height()
                 ) {
                     Log.i(TAG, "mini content ready ${task.id} ${frame.width}x${frame.height}")
                     curtain.resizedImage = frame

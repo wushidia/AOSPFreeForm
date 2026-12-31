@@ -558,6 +558,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             vanish(info)
             return
         }
+        task.updateFrame()
         // WindowOrganizer applies the override only to activities already in the task.
         if (changedPage) change(task.token) { fullscreenActivities(true) }
         task.onSharePageChanged()

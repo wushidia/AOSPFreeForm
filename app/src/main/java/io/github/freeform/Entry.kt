@@ -684,9 +684,7 @@ class Entry : XposedModule() {
             val screen = display.call("getBounds") as Rect
             val landscape = requestedDirection(info.screenOrientation) == 2
             val frame = if (prefs.getString("theme", "original") == "flyme") {
-                val short = minOf(screen.width(), screen.height())
-                if (landscape) Rect(0, 0, Math.round(short * 1.77778f), short)
-                else Rect(0, 0, short, Math.round(short / .58f))
+                flymeLogical(landscape, screen.width(), screen.height(), info.flymeScreenRatio(), intent.flymeSpecialSize())
             } else
                 launchFrame(
                     screen,

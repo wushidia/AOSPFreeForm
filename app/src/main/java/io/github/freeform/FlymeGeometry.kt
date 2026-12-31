@@ -3,11 +3,40 @@ package io.github.freeform
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.RectF
 import kotlin.math.*
 
 internal data class FlymeGeometry(val logical: Rect, val visible: RectF, val scale: Float)
+
+// WM supplies both frames in display coordinates. The task leash crops in
+// buffer coordinates, while the IME overlaps the scaled, uncropped display.
+internal data class FlymeFrame(val height: Int, val crop: Rect) {
+    fun imeBounds(visible: RectF, scale: Float): ImeBounds {
+        val top = visible.top - (crop.top * scale).roundToInt()
+        return ImeBounds(top + (height * scale).roundToInt(), scale)
+    }
+}
+
+internal fun Configuration.flymeFrame(): FlymeFrame? {
+    val window = field("windowConfiguration")!!
+    val bounds = window.call("getBounds") as Rect
+    val app = window.call("getAppBounds") as Rect? ?: return null
+    if (app.isEmpty || !bounds.contains(app) || app.width() != bounds.width()) return null
+    return FlymeFrame(bounds.height(), Rect(app).apply { offset(-bounds.left, -bounds.top) })
+}
+
+internal fun flymeLogical(landscape: Boolean, sw: Int, sh: Int, screenRatio: Boolean, specialSize: Boolean): Rect {
+    val short = min(sw, sh)
+    val long = max(sw, sh)
+    return when {
+        !landscape && specialSize -> Rect(0, 0, short, (short / .45f).roundToInt())
+        screenRatio -> if (landscape) Rect(0, 0, long, short) else Rect(0, 0, short, long)
+        landscape -> Rect(0, 0, (short * 1.77778f).roundToInt(), short)
+        else -> Rect(0, 0, short, (short / .58f).roundToInt())
+    }
+}
 
 // FlymeWindowModeConfig.isUnResizeApp; use Android's game category in place
 // of FlymePackageCategoryCache on non-Meizu devices.
@@ -32,13 +61,14 @@ internal fun Intent.flymeSpecialSize(): Boolean {
 // This maps the visible client rectangle to our existing task transform pipeline.
 internal fun Windows.flymeGeometry(landscape: Boolean, screenRatio: Boolean = false,
                                    specialSize: Boolean = false,
-                                   size: Int = config.flymeSize, onRight: Boolean = false): FlymeGeometry {
+                                   size: Int = config.flymeSize, onRight: Boolean = false,
+                                   frame: FlymeFrame? = null): FlymeGeometry {
     val mirror = wideScreen && config.flymeRightWindow && onRight
     return flymeGeometry(
         landscape, screen.width(), screen.height(), density,
         if (mirror) flymeCutoutInsets.right else flymeCutoutInsets.left,
         (if (mirror) flymeNavigationInsets.right else flymeNavigationInsets.left) > 0,
-        screenRatio, specialSize, size = size, onRight = mirror,
+        screenRatio, specialSize, size = size, onRight = mirror, frame = frame,
         leftLeaning = wideScreen && !landscape && android.provider.Settings.System.getInt(
             app.contentResolver, "notification_show_contact_list", 1) == 0 &&
             android.provider.Settings.System.getInt(app.contentResolver, "window_mode_show_payment", 0) == 0,
@@ -49,24 +79,20 @@ internal fun flymeGeometry(landscape: Boolean, sw: Int, sh: Int, density: Float,
                           cutout: Int = 0, navigationOnLeft: Boolean = false,
                           screenRatio: Boolean = false, specialSize: Boolean = false,
                           leftLeaning: Boolean = false, size: Int = FLYME_DEFAULT_SIZE,
-                          onRight: Boolean = false): FlymeGeometry {
+                          onRight: Boolean = false, frame: FlymeFrame? = null): FlymeGeometry {
     fun dp(value: Int) = (density * value).roundToInt()
-    val short = min(sw, sh)
-    val long = max(sw, sh)
-    val logical = when {
-        !landscape && specialSize -> Rect(0, 0, short, (short / .45f).roundToInt())
-        screenRatio -> if (landscape) Rect(0, 0, long, short) else Rect(0, 0, short, long)
-        landscape -> Rect(0, 0, (short * 1.77778f).roundToInt(), short)
-        else -> Rect(0, 0, short, (short / .58f).roundToInt())
-    }
-    val ratio = logical.width().toFloat() / logical.height()
+    val logical = flymeLogical(landscape, sw, sh, screenRatio, specialSize)
+    // Screen-ratio tasks keep their full buffer size even when the bottom is clipped.
+    val visibleHeight = if (screenRatio && frame?.height == logical.height() &&
+        frame.crop.width() == logical.width()) frame.crop.height() else logical.height()
+    val ratio = logical.width().toFloat() / visibleHeight
     val w: Int
     val h: Int
     val x: Int
     when {
         !landscape && sw <= sh -> {
             w = if (specialSize) dp(280) else (logical.width() * .8f).roundToInt()
-            h = if (specialSize) (w / ratio).roundToInt() else (logical.height() * .8f).roundToInt()
+            h = if (specialSize) (w / ratio).roundToInt() else (visibleHeight * .8f).roundToInt()
             x = ((sw - w) * .5f).roundToInt()
         }
         !landscape -> {
