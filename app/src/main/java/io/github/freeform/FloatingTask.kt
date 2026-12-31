@@ -170,9 +170,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private val captionHeight
         get() = if (expanding) 0 else logical.captionHeight(host.density)
 
-    val contentBounds
-        get() = if (expanding) logical else host.contentBounds(logical)
-
     private var fullFrame = 0f
     private val captionSpace
         get() = visual.height() * captionHeight / logical.height() * (1 - border) * (1 - fullFrame)
@@ -356,7 +353,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             lastDirection = saved.getInt("direction").takeIf { it != 0 }
             box.set(saved.getParcelable("box", RectF::class.java)!!)
             normal.set(saved.getParcelable("normal", RectF::class.java)!!)
-            logical.set(saved.getParcelable("logical", Rect::class.java)!!)
+            // A hot reload can restore bounds saved with the old surface offset.
+            logical.set(host.contentBounds(saved.getParcelable("logical", Rect::class.java)!!))
             if (flymeParkedMini) {
                 val frame = saved.getParcelable("minimizedMini", RectF::class.java)
                 if (frame == null || frame.isEmpty) positionMinimizedMini(box.centerY())
@@ -369,7 +367,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 val g = taskGeometry(lastDirection == 2)
                 logical.set(g.logical)
                 normal.set(g.visible)
-                syncBounds()
                 if (oldGeometry || mode == Mode.NORMAL) box.set(destination())
             } else if (!host.config.flyme && screenRatio == null && taskRatio()) {
                 // Upgrade the old default frame, leaving a manually reshaped window alone.
@@ -405,7 +402,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     source.drop.y - normal.height() / 2,
                 )
             clamp(normal)
-            syncBounds()
+            if (!host.config.flyme) logical.set(host.contentBounds(logical, normal))
             mode = if (mini) Mode.MINI else Mode.NORMAL
             box.set(if (mini) miniBox(true, a.top.toFloat()) else normal)
             if (source?.origin != Origin.HOT) configure()
@@ -479,7 +476,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val density = host.app.resources.displayMetrics.densityDpi * host.config.density / 100
         val background = mode == Mode.PINNED && !parkedMini
         change(token) {
-            bounds(contentBounds)
+            bounds(logical)
             dpi(density)
             fullscreenActivities(true)
             noPip(true)
@@ -496,7 +493,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (!host.config.flyme || !host.wideScreen) return
         // MINI and the edge handle keep their own positions until restored to NORMAL.
         normal.set(taskGeometry(landscape).visible)
-        syncBounds()
         if (mode == Mode.NORMAL && !pinningNow) {
             configure()
             animate(normal)
@@ -512,7 +508,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             logical.set(g.logical)
             normal.set(g.visible)
             clamp(normal)
-            syncBounds()
         } else updateHyperBounds(rotated)
         configure()
         animate(destination(), 453, pinning = mode == Mode.PINNED)
@@ -521,16 +516,15 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private fun updateHyperBounds(rotated: Boolean) {
         val bounds = host.launchBounds(lastDirection == 2, taskRatio())
         val s = host.initialScale(bounds.width(), bounds.height())
-        logical.set(bounds)
         normal.set(
             normal.left,
             normal.top,
-            normal.left + logical.width() * s,
-            normal.top + logical.height() * s,
+            normal.left + bounds.width() * s,
+            normal.top + bounds.height() * s,
         )
         if (rotated) normal.offsetTo(bounds.left.toFloat(), bounds.top.toFloat())
         clamp(normal)
-        syncBounds()
+        logical.set(host.contentBounds(bounds, normal))
     }
 
     fun orientation(direction: Int) {
@@ -566,7 +560,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             normal.set(g.visible)
             clamp(normal)
             logical.set(g.logical)
-            syncBounds()
             configure()
             animate(destination(), 453, pinning = mode == Mode.PINNED, previous = previous)
             return
@@ -582,16 +575,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             old.centerY() + h / 2,
         )
         clamp(normal)
-        logical.set(target)
-        syncBounds()
-        change(token) { bounds(contentBounds) }
+        logical.set(host.contentBounds(target, normal))
+        change(token) { bounds(logical) }
         publishImeBounds()
         Log.i(TAG, "orientation $id $direction $old -> $normal logical=$logical")
         animate(destination(), 453, .95f, .36f, pinning = mode == Mode.PINNED, previous = previous)
-    }
-
-    private fun syncBounds() {
-        logical.offsetTo(normal.left.roundToInt(), normal.top.roundToInt())
     }
 
     private fun destination() =
@@ -622,7 +610,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             val geometry = taskGeometry(landscape)
             logical.set(geometry.logical)
             normal.set(geometry.visible)
-            syncBounds()
             configure()
         } else {
             reconfigure()
@@ -1178,7 +1165,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             if (side != null) {
                 flymeWideRight = side && host.config.flymeRightWindow
                 normal.set(taskGeometry(landscape).visible)
-                syncBounds()
             }
             configure()
         }
@@ -1269,7 +1255,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (reshape) {
             logical.bottom =
                 logical.top + (rect.height() * logical.width() / rect.width()).roundToInt()
-            change(token) { bounds(contentBounds) }
+            change(token) { bounds(host.contentBounds(logical)) }
         }
         if (resized || reshape) publishImeBounds()
         animate(normal, if (reshape) 180 else 345, .95f, .28f)
@@ -1392,7 +1378,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 expanding = true
                 target.round(logical)
                 change(token) {
-                    bounds(contentBounds)
+                    bounds(logical)
                     dpi(0)
                 }
                 animate(

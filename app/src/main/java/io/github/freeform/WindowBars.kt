@@ -48,23 +48,33 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         return systemBars.call("getStatusBarHeightForRotation", context, rotation) as Int
     }
 
-    // FlymeFloatWindowInfo.initForPortWindow. Shell requests the content size.
-    // Expand only the resolved task frame, leaving the request intact for the
-    // next layout. TaskInfo carries the same app bounds back to the leash.
+    // FlymeFloatWindowInfo keeps displayFrame local. WM can still move a
+    // zero-origin request below the physical status bar during resolution.
     val taskClass = loader.loadClass("com.android.server.wm.Task")
     val fragment = loader.loadClass("com.android.server.wm.TaskFragment")
     hook(fragment.getDeclaredMethod("resolveOverrideConfiguration", Configuration::class.java))
         .intercept { chain ->
             val result = chain.proceed()
             val task = chain.thisObject!!
-            if (!taskClass.isInstance(task) || floating(task) == null ||
-                prefs.getString("theme", "original") != "flyme") return@intercept result
+            if (!taskClass.isInstance(task) || floating(task) == null) return@intercept result
+            val flyme = prefs.getString("theme", "original") == "flyme"
+            val display = task.call("getDisplayContent") ?: return@intercept result
+            val area = display.call("getBounds") as Rect
+            if (!flyme && area.width() <= area.height()) return@intercept result
             val config = task.call("getResolvedOverrideConfiguration") as Configuration
             val win = config.field("windowConfiguration")!!
             val bounds = win.call("getBounds") as Rect
-            if (bounds.isEmpty || bounds.width() > bounds.height()) return@intercept result
-            val display = task.call("getDisplayContent") ?: return@intercept result
-            val area = display.call("getBounds") as Rect
+            if (bounds.isEmpty) return@intercept result
+            // A split handoff can still be in freeform with an absolute target.
+            val requested = task.call("getRequestedOverrideBounds") as Rect
+            if (!requested.isEmpty && requested.left == 0 && requested.top == 0) {
+                val app = win.call("getAppBounds") as Rect?
+                if (app != null && !app.isEmpty) app.offset(-bounds.left, -bounds.top)
+                bounds.offsetTo(0, 0)
+            }
+            // Expand only the resolved portrait frame. The visible frame keeps
+            // its local bar insets for both the client and the surface crop.
+            if (!flyme || bounds.width() > bounds.height()) return@intercept result
             val w = minOf(area.width(), area.height())
             val h = maxOf(area.width(), area.height())
             if (bounds.width() != w) return@intercept result
@@ -125,9 +135,10 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
             if (flyme) bar.call("setVisibleFrame", bar.call("getFrame"))
             bar.call("updateSideHint", bounds)
         }
-        if (flyme) {
+        val area = display.call("getBounds") as Rect
+        if (flyme || area.width() > area.height() && bounds.left == 0 && bounds.top == 0)
             out.call("setDisplayFrame", bounds)
-            val area = display.call("getBounds") as Rect
+        if (flyme) {
             val landscape = bounds.width() > bounds.height()
             val top = when {
                 !landscape -> client?.crop?.top?.takeIf { it > 0 } ?: statusHeight(display, 0)

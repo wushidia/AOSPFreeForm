@@ -642,14 +642,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         return screenRatio(pkg, activity)
     }
 
-    fun launchBounds(landscape: Boolean = false, screenRatio: Boolean = false, onRight: Boolean = false,
+    fun launchBounds(landscape: Boolean = false, screenRatio: Boolean = false,
                      specialSize: Boolean = false): Rect {
-        if (config.flyme) {
-            val g = flymeGeometry(landscape, screenRatio, specialSize, onRight = onRight)
-            return Rect(g.visible.left.roundToInt(), g.visible.top.roundToInt(),
-                g.visible.left.roundToInt() + g.logical.width(),
-                g.visible.top.roundToInt() + g.logical.height())
-        }
+        if (config.flyme)
+            return flymeLogical(landscape, screen.width(), screen.height(), screenRatio, specialSize)
         val short = min(screen.width(), screen.height())
         val frame = launchFrame(screen, config.width, config.height, landscape, screenRatio)
         val w = frame.width()
@@ -674,20 +670,22 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         return Rect(x, y, x + w, y + h)
     }
 
-    fun contentBounds(frame: Rect): Rect {
-        return Rect(frame).apply {
-            // Fullscreen clients may clip reported bounds at the display edge.
-            // The leash positions the window independently of this logical origin.
-            offsetTo(
-                min(left, max(0, screen.width() - width())),
-                min(top, max(0, screen.height() - height())),
-            )
-        }
+    fun contentBounds(frame: Rect, position: RectF? = null): Rect {
+        // Flyme's display frame starts at the origin. In landscape even a
+        // Hyper window's left edge can lie beyond its entire client width.
+        val bounds = Rect(0, 0, frame.width(), frame.height())
+        if (config.flyme || wideScreen) return bounds
+        // Preserve Hyper's portrait placement within the physical display.
+        bounds.offsetTo(
+            min(position?.left?.roundToInt() ?: frame.left, max(0, screen.width() - frame.width())),
+            min(position?.top?.roundToInt() ?: frame.top, max(0, screen.height() - frame.height())),
+        )
+        return bounds
     }
 
-    fun launchOptions(activity: ActivityInfo? = null, onRight: Boolean = false): ActivityOptions {
+    fun launchOptions(activity: ActivityInfo? = null): ActivityOptions {
         val ratio = activity != null && screenRatio(activity.packageName, activity)
-        return options(contentBounds(launchBounds(requestedDirection(activity?.screenOrientation) == 2, ratio, onRight)))
+        return options(contentBounds(launchBounds(requestedDirection(activity?.screenOrientation) == 2, ratio)))
     }
 
     internal fun taskOptions(task: RunningTaskInfo?): ActivityOptions {
@@ -732,7 +730,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             ),
-            launchOptions(entry, wheelRight == true).toBundle(),
+            launchOptions(entry).toBundle(),
         )
     }
 
