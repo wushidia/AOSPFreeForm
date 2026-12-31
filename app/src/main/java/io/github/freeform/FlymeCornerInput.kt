@@ -33,15 +33,15 @@ private class FlymeCornerInput(private val service: Any) : BroadcastReceiver() {
     fun start(requestRegions: Boolean) {
         context.registerReceiver(this, IntentFilter(FLYME_CORNERS), "android.permission.STATUS_BAR_SERVICE",
             handler, Context.RECEIVER_EXPORTED)
-        if (requestRegions) context.sendBroadcast(Intent(TO_HOME).apply {
-            setPackage(LAUNCHER)
+        if (requestRegions) for (target in LAUNCHERS) context.sendBroadcast(Intent(TO_HOME).apply {
+            setPackage(target)
             addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
             putExtra("event", "corners")
         }, "android.permission.STATUS_BAR_SERVICE")
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (sentFromPackage != LAUNCHER) return
+        if (sentFromPackage !in LAUNCHERS) return
         val left = intent.getParcelableExtra("left", RectF::class.java)
         val right = intent.getParcelableExtra("right", RectF::class.java)
         val next = if (left == null || right == null) null else CornerRegions(

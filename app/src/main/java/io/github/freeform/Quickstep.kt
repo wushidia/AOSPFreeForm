@@ -142,7 +142,22 @@ class Quickstep(
                             ?: gesture.chooseBackground(active)
                             ?: return@intercept chain.proceed()
                     val args = chain.args.toTypedArray()
-                    args[0] = group.javaClass.call("forFullscreenTasks", task)
+                    args[0] =
+                        runCatching { group.javaClass.call("forFullscreenTasks", task) }
+                            .getOrElse {
+                                // R8-shrunk Android 17 launchers strip the static factory while
+                                // retaining GroupedTaskInfo(deskId, deskDisplayId, tasks, type, minimizedTaskIds).
+                                group.javaClass
+                                    .getDeclaredConstructor(
+                                        Int::class.javaPrimitiveType,
+                                        Int::class.javaPrimitiveType,
+                                        List::class.java,
+                                        Int::class.javaPrimitiveType,
+                                        IntArray::class.java,
+                                    )
+                                    .apply { isAccessible = true }
+                                    .newInstance(-1, -1, listOf(task), 1, null)
+                            }
                     Log.i(TAG, "overview behind freeform: ${task.taskId}")
                     chain.proceed(args)
                 }

@@ -9,6 +9,8 @@ import android.util.Log
 import android.view.*
 
 const val LAUNCHER = "com.android.launcher3"
+internal const val NEXUS_LAUNCHER = "com.google.android.apps.nexuslauncher"
+internal val LAUNCHERS = setOf(LAUNCHER, NEXUS_LAUNCHER)
 private const val TO_SHELL = "$PACKAGE.RECENTS"
 internal const val TO_HOME = "$PACKAGE.QUICKSTEP"
 
@@ -20,7 +22,7 @@ enum class Origin {
 // Only the initial Binder exchange crosses ActivityManager. Snapshots travel through
 // ResultReceiver so their hardware buffers never become broadcast extras.
 abstract class RecentsChannel(val app: android.app.Application) : BroadcastReceiver() {
-    private val home = app.packageName == LAUNCHER
+    private val home = app.packageName in LAUNCHERS
     internal var peer: ResultReceiver? = null
         private set
     private val receiver =
@@ -31,15 +33,18 @@ abstract class RecentsChannel(val app: android.app.Application) : BroadcastRecei
         }
 
     private fun connect(event: String) {
-        app.sendBroadcast(
-            Intent(if (home) TO_SHELL else TO_HOME).apply {
-                setPackage(if (home) SYSTEM_UI else LAUNCHER)
-                addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
-                putExtra("event", event)
-                putExtra("receiver", receiver)
-            },
-            "android.permission.STATUS_BAR_SERVICE",
-        )
+        val targets = if (home) listOf(SYSTEM_UI) else LAUNCHERS.toList()
+        for (target in targets) {
+            app.sendBroadcast(
+                Intent(if (home) TO_SHELL else TO_HOME).apply {
+                    setPackage(target)
+                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
+                    putExtra("event", event)
+                    putExtra("receiver", receiver)
+                },
+                "android.permission.STATUS_BAR_SERVICE",
+            )
+        }
     }
 
     fun listen() {
