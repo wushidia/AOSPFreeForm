@@ -31,6 +31,8 @@ data class Transform(
     val alpha: Float,
     val visible: Boolean,
 ) {
+    val localRadius get() = radius * 2 / (sx + sy)
+
     fun applyTo(t: SurfaceControl.Transaction) {
         if (!sc.isValid) return
         t.setCrop(sc, crop)
@@ -39,7 +41,7 @@ data class Transform(
             .setLayer(sc, layer)
             .setAlpha(sc, alpha)
             .setVisibility(sc, visible)
-        t.call("setCornerRadius", sc, radius * 2 / (sx + sy))
+        t.call("setCornerRadius", sc, localRadius)
         t.call("setShadowRadius", sc, shadow)
     }
 }

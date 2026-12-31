@@ -16,6 +16,7 @@ import android.view.SurfaceControl
 import android.view.WindowManager.LayoutParams
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.*
+import java.lang.ref.WeakReference
 import java.util.concurrent.FutureTask
 
 private fun <T> onMain(action: () -> T): T {
@@ -153,6 +154,7 @@ class Entry : XposedModule() {
                 chain.proceed()
             }
         }
+        installBackAnimation(windows)
         val listener = loader.loadClass(prefix + "freeform.FreeformTaskListener")
         for (method in listener.declaredMethods) when (method.name) {
             "onTaskAppeared" ->
@@ -447,6 +449,71 @@ class Entry : XposedModule() {
         windows.start(saved)
         if (split != null) windows.main.post { windows.split.resume(split) }
         Log.i(TAG, "SystemUI ready, restored=${saved?.size ?: 0}")
+    }
+
+    private fun installBackAnimation(windows: Windows) {
+        val animation = runCatching {
+            loader.loadClass("com.android.wm.shell.back.CrossActivityBackAnimation")
+        }.getOrNull() ?: return
+        val apply = animation.declaredMethods.firstOrNull {
+            it.name == "applyTransaction" && it.parameterCount == 0
+        } ?: return
+        val scrim = animation.declaredFields.firstOrNull { it.name == "scrimLayer" }
+            ?.apply { isAccessible = true } ?: return
+        val radius = animation.declaredFields.firstOrNull { it.name == "cornerRadius" }
+            ?.apply { isAccessible = true }
+        // Shell can inline the first apply into startBackAnimation.
+        animation.declaredMethods.filter { it.name == "startBackAnimation" }.forEach { deoptimize(it) }
+        var last = WeakReference<SurfaceControl>(null)
+        hook(apply).intercept { chain ->
+            val owner = chain.thisObject!!
+            val layer = scrim.get(owner) as? SurfaceControl
+            if (layer != null && layer !== last.get()) {
+                last = WeakReference(layer)
+                if (windows.transforms.isNotEmpty()) runCatching {
+                    val closing = owner.field("closingTarget") ?: return@runCatching
+                    val info = closing.field("taskInfo") as? RunningTaskInfo ?: return@runCatching
+                    if (owner.field("enteringTarget")?.field("taskId") != info.taskId) return@runCatching
+                    val frame = backAnimationFrame(windows, info) ?: return@runCatching
+                    val bounds = closing.field("windowConfiguration")!!.call("getBounds") as Rect
+                    attachBackLayers(owner, layer, frame.sc, bounds)
+                    // Shell reapplies these to both moving pages on every frame.
+                    // Round the visible client, excluding Flyme's system bar area.
+                    val crop = owner.field("cropRect") as Rect
+                    if (crop.intersect(frame.crop)) radius?.setFloat(owner, frame.localRadius)
+                }.onFailure { Log.w(TAG, "Cannot attach back animation layers", it) }
+            }
+            chain.proceed()
+        }
+    }
+
+    private fun backAnimationFrame(windows: Windows, info: RunningTaskInfo): Transform? {
+        if (!windows.accepts(info)) return null
+        return onMain {
+            val task = windows.tasks[info.taskId] ?: return@onMain null
+            windows.transforms[info.taskId]?.takeIf {
+                task.token == info.tokenHandle && task.mode == Mode.NORMAL &&
+                    task.visible && !task.exiting && it.sc === task.leash && it.sc.isValid
+            }
+        }
+    }
+
+    private fun attachBackLayers(animation: Any, scrim: SurfaceControl, parent: SurfaceControl, bounds: Rect) {
+        // The activity leashes already inherit the task transform. Shell creates
+        // its color layers on the display area, with crops in display coordinates.
+        val t = animation.field("transaction") as SurfaceControl.Transaction
+        fun attach(layer: SurfaceControl?) {
+            if (layer == null || !layer.isValid) return
+            t.reparent(layer, parent)
+            // The stationary background and scrim inherit the task's rounded crop.
+            t.call("setCornerRadius", layer, 0f)
+            if (bounds.left != 0 || bounds.top != 0)
+                t.setPosition(layer, -bounds.left.toFloat(), -bounds.top.toFloat())
+        }
+        attach(animation.field("background")?.field("mBackgroundSurface") as? SurfaceControl)
+        attach(scrim)
+        attach(animation.field("leftLetterboxLayer") as? SurfaceControl)
+        attach(animation.field("rightLetterboxLayer") as? SurfaceControl)
     }
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
