@@ -21,7 +21,8 @@ internal fun pinSpring(start: Float, end: Float, velocity: Float, seconds: Float
 // SunOS "Mini" is our NORMAL, "Pinned" is our MINI (not the edge handle).
 internal enum class FlymeMove(val millis: Long) {
     OPEN(500), CLOSE(130), DISMISS_PIN(300), PIN(520), MOVE_PIN(420), RESTORE(500),
-    FULLSCREEN(420), MINI_FULLSCREEN(400), FROM_FULL(336), RESIZE(550), SLIDE_IN(400), SLIDE_OUT(200), RETURN(420);
+    FULLSCREEN(420), MINI_FULLSCREEN(400), FROM_FULL(336), RESIZE(550), SLIDE_IN(400), SLIDE_OUT(200),
+    BAR_RETURN(200), RETURN(420);
 
     fun scale(s: Float): Float = when (this) {
         MINI_FULLSCREEN -> mode.at(s, .40f)
@@ -32,6 +33,7 @@ internal enum class FlymeMove(val millis: Long) {
         RESIZE -> resize.at(s, .55f)
         SLIDE_IN -> spring(s, .81f, .28f)
         SLIDE_OUT -> 1f - (1f - (s / .18f).coerceAtMost(1f)).let { it * it }
+        BAR_RETURN -> mode.at(s, .20f)
         DISMISS_PIN -> mode.at(s, .30f)
         FROM_FULL -> fadeCurve(s / .336f)
         else -> mode.at(s, .42f)

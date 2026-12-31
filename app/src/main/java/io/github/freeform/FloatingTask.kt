@@ -200,6 +200,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     var flymeExitBar: RectF? = null
         private set
+    internal var flymeBarActive = false
+        private set
     var flymeBarScale = 1f
         private set
     var snapshotAlpha = 0f
@@ -582,7 +584,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val frame = visual
         if (moving && host.config.flyme && mode != Mode.PINNED) {
             radius = flymeRadius(frame)
-            if (mode == Mode.NORMAL) {
+            if (mode == Mode.NORMAL && !flymeBarActive) {
                 val ratio = (frame.width() / normal.width()).coerceIn(0f, 1f)
                 decorAlpha = ((ratio - .65f) / .35f).coerceIn(0f, 1f)
             }
@@ -653,10 +655,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         host.decor.frameChanged(this)
     }
 
-    fun startDrag() {
+    fun startDrag(bar: Boolean = false) {
         if (pinningNow && mode == Mode.NORMAL) change(token) { focus(true) }
         cancel()
         stableStyle()
+        flymeBarActive = bar
         moving = true
     }
 
@@ -667,6 +670,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         motion.stop()
         flymeHandle = null
         flymeExitBar = null
+        flymeBarActive = false
         flymeBarScale = 1f
         finishTransition()
         follow.stop()
@@ -694,6 +698,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         notification: Boolean = false,
         leavingMini: Boolean = false,
         toMini: Boolean = false,
+        barReturn: Boolean = false,
         transitionFinish: (() -> Unit)? = null,
         done: () -> Unit = {},
     ) {
@@ -704,6 +709,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         opening = launch
         notificationOpening = notification
         pinningNow = pinning
+        flymeBarActive = barReturn
         snapshot = previous
         val to = RectF(target)
         settleTarget.set(to)
@@ -738,6 +744,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             linkage -> FlymeMove.FROM_FULL
             leavingMini -> FlymeMove.RESTORE
             toMini -> FlymeMove.pin(start, to)
+            barReturn -> FlymeMove.BAR_RETURN
             abs(start.width() - to.width()) > 1f -> FlymeMove.RESIZE
             else -> FlymeMove.RETURN
         }
@@ -761,6 +768,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         ) { s, end ->
             if (end) {
                 settleTarget.setEmpty()
+                flymeBarActive = false
                 opening = false
                 notificationOpening = false
                 notificationIcon = null
@@ -835,6 +843,17 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun rollback(origin: RectF) = animate(origin, pinning = mode == Mode.PINNED)
+
+    // A new DOWN can interrupt the return. Always settle at the saved NORMAL frame.
+    internal fun returnFlymeBar() {
+        if (!flymeBarActive || !moving) return
+        if (box != normal) animate(normal, barReturn = true)
+        else {
+            moving = false
+            flymeBarActive = false
+            render()
+        }
+    }
 
     fun enterOverview() {
         if (mode != Mode.NORMAL || !visible || exiting || pinningNow) return
