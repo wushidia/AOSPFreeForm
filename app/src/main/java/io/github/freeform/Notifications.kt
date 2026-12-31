@@ -2,6 +2,7 @@ package io.github.freeform
 
 import android.app.*
 import android.app.ActivityManager.RunningTaskInfo
+import android.content.pm.ResolveInfo
 import android.graphics.*
 import android.os.Binder
 import android.os.IBinder
@@ -133,8 +134,14 @@ class Notifications(private val host: Windows) {
     private var source: RectF? = null
     private val timeout = Runnable { finishLaunch() }
 
-    private fun launchOptions(rect: RectF, explicitLaunch: Boolean = true): android.os.Bundle {
-        val opts = host.launchOptions()
+    private fun launchOptions(rect: RectF, intent: PendingIntent, explicitLaunch: Boolean = true): android.os.Bundle {
+        // For a chooser, wait for the task callback to pick the package.
+        val activity = runCatching {
+            val targets = intent.call("queryIntentComponents", 0) as List<*>
+            (targets.singleOrNull() as? ResolveInfo)?.activityInfo
+        }.getOrNull()
+        // Hyper keeps its default launch frame for ordinary notifications.
+        val opts = host.launchOptions(activity?.takeIf { !explicitLaunch || host.screenRatio(it.packageName, it) })
         if (explicitLaunch) opts.pendingIntentBackgroundActivityStartMode =
             ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
         val token = Binder()
@@ -148,7 +155,7 @@ class Notifications(private val host: Windows) {
 
     private fun launch(intent: PendingIntent, rect: RectF): Boolean {
         return try {
-            intent.send(host.app, 0, null, null, null, null, launchOptions(rect))
+            intent.send(host.app, 0, null, null, null, null, launchOptions(rect, intent))
             true
         } catch (_: PendingIntent.CanceledException) {
             finishLaunch()
@@ -235,7 +242,7 @@ class Notifications(private val host: Windows) {
             val args = chain.args.toTypedArray()
             val options = android.os.Bundle()
             (args[6] as? android.os.Bundle)?.let(options::putAll)
-            options.putAll(launchOptions(RectF(), explicitLaunch = false))
+            options.putAll(launchOptions(RectF(), current.intent, explicitLaunch = false))
             args[6] = options
             chain.proceed(args)
         }

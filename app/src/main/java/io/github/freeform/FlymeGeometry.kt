@@ -1,8 +1,6 @@
 package io.github.freeform
 
 import android.content.Intent
-import android.content.pm.ActivityInfo
-import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.RectF
@@ -29,32 +27,23 @@ internal fun Configuration.flymeFrame(): FlymeFrame? {
 
 internal fun flymeLogical(landscape: Boolean, sw: Int, sh: Int, screenRatio: Boolean, specialSize: Boolean): Rect {
     val short = min(sw, sh)
-    val long = max(sw, sh)
     return when {
         !landscape && specialSize -> Rect(0, 0, short, (short / .45f).roundToInt())
-        screenRatio -> if (landscape) Rect(0, 0, long, short) else Rect(0, 0, short, long)
+        screenRatio -> screenFrame(landscape, sw, sh)
         landscape -> Rect(0, 0, (short * 1.77778f).roundToInt(), short)
         else -> Rect(0, 0, short, (short / .58f).roundToInt())
     }
 }
 
-// FlymeWindowModeConfig.isUnResizeApp; use Android's game category in place
-// of FlymePackageCategoryCache on non-Meizu devices.
-private val screenRatioPackages = setOf(
-    "com.meizu.media.camera", "com.meitu.meiyancamera", "vStudio.Android.Camera360",
-    "com.campmobile.snowcamera", "com.linecorp.b612.android", "com.android.bankabc",
-)
-
-internal fun ActivityInfo?.flymeScreenRatio() = this != null &&
-    (packageName in screenRatioPackages || applicationInfo.category == ApplicationInfo.CATEGORY_GAME)
-
-// MEIZU_FLAG_WM_SPECIAL_SIZE belongs to IntentExt, not Intent.flags.
+// MEIZU_FLAG_UN_RESIZE_TASK and MEIZU_FLAG_WM_SPECIAL_SIZE belong to IntentExt.
 private val intentExtension = Intent::class.java.declaredFields.firstOrNull { it.name == "mExt" }
     ?.apply { isAccessible = true }
-internal fun Intent.flymeSpecialSize(): Boolean {
+private fun Intent.hasFlymeFlag(flag: Int): Boolean {
     val ext = intentExtension?.get(this) ?: return false
-    return ext.javaClass.name == "android.content.IntentExt" && (ext.field("mMeizuFlags") as Int) and 32768 != 0
+    return ext.javaClass.name == "android.content.IntentExt" && (ext.field("mMeizuFlags") as Int) and flag != 0
 }
+internal fun Intent.flymeUnResize() = hasFlymeFlag(2048)
+internal fun Intent.flymeSpecialSize() = hasFlymeFlag(32768)
 
 // Flyme 12.6 com.flyme.runtime/service-flyme.jar, FlymeFloatWindowInfo and
 // FlymeMiniWindowInfo. Resource values come from this ROM's framework-res.apk.

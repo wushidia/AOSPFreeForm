@@ -4,6 +4,7 @@ import android.app.ActivityManager.RunningTaskInfo
 import android.app.ActivityOptions
 import android.app.Application
 import android.app.Instrumentation
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
@@ -683,14 +684,17 @@ class Entry : XposedModule() {
             val display = source.call("getDisplayContent")!!
             val screen = display.call("getBounds") as Rect
             val landscape = requestedDirection(info.screenOrientation) == 2
+            val context = display.call("getDisplayPolicy")!!.call("getSystemUiContext") as Context
+            val ratio = intent.flymeUnResize() || context.packageManager.screenRatio(info.packageName, info)
             val frame = if (prefs.getString("theme", "original") == "flyme") {
-                flymeLogical(landscape, screen.width(), screen.height(), info.flymeScreenRatio(), intent.flymeSpecialSize())
+                flymeLogical(landscape, screen.width(), screen.height(), ratio, intent.flymeSpecialSize())
             } else
                 launchFrame(
                     screen,
                     prefs.getInt("width", 70),
                     prefs.getInt("height", 112),
                     landscape,
+                    ratio,
                 )
             options.launchBounds = frame
             options.call("setLaunchWindowingMode", FREEFORM)

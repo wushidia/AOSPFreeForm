@@ -170,6 +170,7 @@ class Split(private val host: Windows) {
             3,
             4 -> {
                 returning = slot == 3
+                val task = managed[id]
                 if (returning) hold(id, pane.bounds)
                 main.post { controller!!.call("moveTaskToFullscreen", other.id) }
                 if (slot == 3)
@@ -179,7 +180,7 @@ class Split(private val host: Windows) {
                             atm.call(
                                 "startActivityFromRecents",
                                 id,
-                                host.launchOptions().toBundle(),
+                                host.taskOptions(task).toBundle(),
                             )
                         },
                         500,

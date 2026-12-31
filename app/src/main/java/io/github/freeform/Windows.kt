@@ -3,6 +3,7 @@ package io.github.freeform
 import android.app.*
 import android.app.ActivityManager.RunningTaskInfo
 import android.content.*
+import android.content.pm.ActivityInfo
 import android.graphics.*
 import android.os.*
 import android.provider.Settings
@@ -66,11 +67,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     val sidebar = Sidebar(this)
     var catalog = LauncherCatalog(this)
         private set
+    private val screenRatios = ConcurrentHashMap<String, Boolean>()
     private val launcherChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             // A replacement sends PACKAGE_ADDED once the new package is ready.
             if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
                 intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            intent.data?.schemeSpecificPart?.let { screenRatios.remove(it) }
             catalog = catalog.replacement()
             catalog.preload()
         }
@@ -622,15 +625,30 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         return min(base, min(safe.width().toFloat() / w, safe.height().toFloat() / h))
     }
 
-    fun launchBounds(landscape: Boolean = false, screenRatio: Boolean = false, onRight: Boolean = false): Rect {
+    internal fun screenRatio(pkg: String, activity: ActivityInfo?) =
+        screenRatios.getOrPut(pkg) { app.packageManager.screenRatio(pkg, activity) }
+
+    // Start with the task's base package. Only an app orientation
+    // change lets the top activity select a different aspect ratio.
+    internal fun screenRatio(task: RunningTaskInfo, useTop: Boolean = false): Boolean {
+        if (task.baseIntent.flymeUnResize()) return true
+        val activity = task.topInfo
+        val top = task.topActivity?.packageName ?: activity?.packageName
+        val pkg = (if (useTop) top else null) ?: task.baseIntent.component?.packageName
+            ?: task.baseActivity?.packageName ?: top ?: return false
+        return screenRatio(pkg, activity)
+    }
+
+    fun launchBounds(landscape: Boolean = false, screenRatio: Boolean = false, onRight: Boolean = false,
+                     specialSize: Boolean = false): Rect {
         if (config.flyme) {
-            val g = flymeGeometry(landscape, screenRatio, onRight = onRight)
+            val g = flymeGeometry(landscape, screenRatio, specialSize, onRight = onRight)
             return Rect(g.visible.left.roundToInt(), g.visible.top.roundToInt(),
                 g.visible.left.roundToInt() + g.logical.width(),
                 g.visible.top.roundToInt() + g.logical.height())
         }
         val short = min(screen.width(), screen.height())
-        val frame = launchFrame(screen, config.width, config.height, landscape)
+        val frame = launchFrame(screen, config.width, config.height, landscape, screenRatio)
         val w = frame.width()
         val h = frame.height()
         val s = initialScale(w, h)
@@ -664,8 +682,14 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
     }
 
-    fun launchOptions(orientation: Int? = null, screenRatio: Boolean = false, onRight: Boolean = false): ActivityOptions {
-        return options(contentBounds(launchBounds(requestedDirection(orientation) == 2, screenRatio, onRight)))
+    fun launchOptions(activity: ActivityInfo? = null, onRight: Boolean = false): ActivityOptions {
+        val ratio = activity != null && screenRatio(activity.packageName, activity)
+        return options(contentBounds(launchBounds(requestedDirection(activity?.screenOrientation) == 2, ratio, onRight)))
+    }
+
+    internal fun taskOptions(task: RunningTaskInfo?): ActivityOptions {
+        if (task == null || !config.flyme && !screenRatio(task)) return launchOptions()
+        return options(contentBounds(frameFor(task)))
     }
 
     fun collapse() {
@@ -705,7 +729,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             ),
-            launchOptions(entry.screenOrientation, entry.flymeScreenRatio(), wheelRight == true).toBundle(),
+            launchOptions(entry, wheelRight == true).toBundle(),
         )
     }
 
@@ -746,8 +770,8 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
 
     fun frameFor(task: RunningTaskInfo): Rect {
-        val activity = task.field("topActivityInfo") as? android.content.pm.ActivityInfo
-        return launchBounds(requestedDirection(activity?.screenOrientation) == 2, activity.flymeScreenRatio())
+        val landscape = requestedDirection(task.topInfo?.screenOrientation) == 2
+        return launchBounds(landscape, screenRatio(task), specialSize = config.flyme && task.baseIntent.flymeSpecialSize())
     }
 
     fun shrink() {
@@ -762,7 +786,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 atm.call(
                     "startActivityFromRecents",
                     target.taskId,
-                    launchOptions().toBundle(),
+                    taskOptions(target).toBundle(),
                 )
             },
             180,

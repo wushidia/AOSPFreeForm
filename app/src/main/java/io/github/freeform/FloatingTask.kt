@@ -10,6 +10,8 @@ import android.util.Log
 import android.view.SurfaceControl
 import kotlin.math.*
 
+private const val FLYME_GEOMETRY_VERSION = 5
+
 enum class Mode {
     NORMAL,
     MINI,
@@ -54,6 +56,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     var flymeWideRight = false
         private set
     private var flymeFrame: FlymeFrame? = null
+    private var screenRatio: Boolean? = null
     // An orientation change can deliver TaskInfo after the first animation frame.
     internal val clientFrame
         get() = flymeFrame?.takeIf {
@@ -70,10 +73,17 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (!logical.isEmpty && !expanding) publishImeBounds()
     }
 
-    private fun taskGeometry(landscape: Boolean, size: Int = host.config.flymeSize) = host.flymeGeometry(
-        landscape, (info.field("topActivityInfo") as? android.content.pm.ActivityInfo).flymeScreenRatio(),
-        info.baseIntent.flymeSpecialSize(), size, onRight = flymeWideRight, frame = flymeFrame,
-    )
+    // Only an app orientation change selects a new policy. A manual Hyper
+    // resize changes the current bounds without changing the next launch frame.
+    private fun taskRatio(useTop: Boolean = false) =
+        screenRatio?.takeUnless { useTop }
+            ?: host.screenRatio(info, useTop).also { screenRatio = it }
+
+    private fun taskGeometry(landscape: Boolean, size: Int = host.config.flymeSize): FlymeGeometry {
+        val changed = !logical.isEmpty && this.landscape != landscape
+        return host.flymeGeometry(landscape, taskRatio(changed), info.baseIntent.flymeSpecialSize(), size,
+            onRight = flymeWideRight, frame = flymeFrame)
+    }
 
     fun flymeResizeFrame(size: Int) = taskGeometry(landscape, size).visible
 
@@ -341,27 +351,33 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 if (frame == null || frame.isEmpty) positionMinimizedMini(box.centerY())
                 else minimizedMini.set(frame)
             }
-            val oldGeometry = saved.getInt("flymeGeometryVersion", 0) < 4
+            val ratioKey = if (saved.containsKey("screenRatio")) "screenRatio" else "flymeScreenRatio"
+            if (saved.containsKey(ratioKey)) screenRatio = saved.getBoolean(ratioKey)
+            val oldGeometry = saved.getInt("flymeGeometryVersion", 0) < FLYME_GEOMETRY_VERSION || screenRatio == null
             if (host.config.flyme && (oldGeometry || host.wideScreen && onRight != flymeWideRight)) {
                 val g = taskGeometry(lastDirection == 2)
                 logical.set(g.logical)
                 normal.set(g.visible)
                 syncBounds()
                 if (oldGeometry || mode == Mode.NORMAL) box.set(destination())
+            } else if (!host.config.flyme && screenRatio == null && taskRatio()) {
+                // Upgrade the old default frame, leaving a manually reshaped window alone.
+                val previous = host.launchBounds(lastDirection == 2)
+                if (logical.width() == previous.width() && logical.height() == previous.height()) {
+                    updateHyperBounds(false)
+                    box.set(destination())
+                }
             }
             configure()
         } else {
-            val orientation =
-                (info.field("topActivityInfo") as? android.content.pm.ActivityInfo)
-                    ?.screenOrientation
-            lastDirection = requestedDirection(orientation)
+            lastDirection = requestedDirection(info.topInfo?.screenOrientation)
             val a = host.safe
             if (host.config.flyme) {
                 val g = taskGeometry(lastDirection == 2)
                 logical.set(g.logical)
                 normal.set(g.visible)
             } else {
-                val bounds = host.frameFor(info)
+                val bounds = host.launchBounds(lastDirection == 2, taskRatio())
                 val scale = host.initialScale(bounds.width(), bounds.height())
                 logical.set(bounds)
                 val stagger = (host.tasks.size - 1) * dp(14)
@@ -484,11 +500,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             normal.set(g.visible)
             clamp(normal)
             syncBounds()
-            configure()
-            animate(destination(), 453, pinning = mode == Mode.PINNED)
-            return
-        }
-        val bounds = host.launchBounds(lastDirection == 2)
+        } else updateHyperBounds(rotated)
+        configure()
+        animate(destination(), 453, pinning = mode == Mode.PINNED)
+    }
+
+    private fun updateHyperBounds(rotated: Boolean) {
+        val bounds = host.launchBounds(lastDirection == 2, taskRatio())
         val s = host.initialScale(bounds.width(), bounds.height())
         logical.set(bounds)
         normal.set(
@@ -500,8 +518,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (rotated) normal.offsetTo(bounds.left.toFloat(), bounds.top.toFloat())
         clamp(normal)
         syncBounds()
-        configure()
-        animate(destination(), 453, pinning = mode == Mode.PINNED)
     }
 
     fun orientation(direction: Int) {
@@ -542,7 +558,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             animate(destination(), 453, pinning = mode == Mode.PINNED, previous = previous)
             return
         }
-        val target = host.launchBounds(orientation == 2)
+        val target = host.launchBounds(orientation == 2, taskRatio(useTop = true))
         val s = host.initialScale(target.width(), target.height())
         val w = target.width() * s
         val h = target.height() * s
@@ -1410,7 +1426,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         return Bundle().apply {
             putParcelable("info", info)
             putParcelable("leash", leash)
-            putInt("flymeGeometryVersion", 4)
+            putInt("flymeGeometryVersion", FLYME_GEOMETRY_VERSION)
+            screenRatio?.let { putBoolean("screenRatio", it) }
             putFloat("miniAnchor", miniAnchor)
             putFloat("handleAnchor", handleAnchor)
             if (mode == Mode.PINNED && from == Mode.MINI && !minimizedMini.isEmpty)

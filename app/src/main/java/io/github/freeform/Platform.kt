@@ -2,6 +2,9 @@ package io.github.freeform
 
 import android.app.ActivityManager.RunningTaskInfo
 import android.app.ActivityOptions
+import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.os.Binder
 import android.os.Parcel
@@ -49,6 +52,8 @@ val RunningTaskInfo.standard
             field("userId") == android.os.Process.myUserHandle().call("getIdentifier")
 val RunningTaskInfo.focused
     get() = field("isFocused") == true
+internal val RunningTaskInfo.topInfo
+    get() = field("topActivityInfo") as? ActivityInfo
 
 private val organizer by lazy {
     Class.forName("android.window.WindowOrganizer").getConstructor().newInstance()
@@ -152,6 +157,32 @@ fun Windows.recentTasks() =
 fun Windows.foreground() =
     recentTasks().firstOrNull { it.isVisible && it.focused && it.mode == 1 && it.standard }
 
+private const val UN_RESIZE = "window_mode_un_resize"
+private val screenRatioPackages = setOf(
+    "com.meizu.media.camera", "com.meitu.meiyancamera", "vStudio.Android.Camera360",
+    "com.campmobile.snowcamera", "com.linecorp.b612.android", "com.android.bankabc",
+)
+
+// FlymeWindowModeConfig.isUnResizeApp and FlymePackageCategoryCache.isGameInner.
+// An explicit false also overrides the package list and both game declarations.
+@Suppress("DEPRECATION")
+internal fun PackageManager.screenRatio(pkg: String, activity: ActivityInfo?): Boolean {
+    val fallback = activity?.applicationInfo?.takeIf { it.packageName == pkg }
+    // TaskInfo normally omits application metadata.
+    val info = if (fallback?.metaData != null) fallback else try {
+        getApplicationInfo(pkg, PackageManager.GET_META_DATA)
+    } catch (_: PackageManager.NameNotFoundException) {
+        fallback
+    } catch (_: SecurityException) {
+        fallback
+    }
+    val data = info?.metaData
+    if (data?.containsKey(UN_RESIZE) == true) return data.getBoolean(UN_RESIZE)
+    if (pkg in screenRatioPackages) return true
+    return info != null && (info.category == ApplicationInfo.CATEGORY_GAME ||
+        info.flags and ApplicationInfo.FLAG_IS_GAME != 0)
+}
+
 fun requestedDirection(request: Int?) =
     when (request) {
         0,
@@ -165,7 +196,11 @@ fun requestedDirection(request: Int?) =
         else -> null
     }
 
-fun launchFrame(screen: Rect, width: Int, height: Int, landscape: Boolean): Rect {
+internal fun screenFrame(landscape: Boolean, sw: Int, sh: Int) =
+    if (landscape == (sw > sh)) Rect(0, 0, sw, sh) else Rect(0, 0, sh, sw)
+
+fun launchFrame(screen: Rect, width: Int, height: Int, landscape: Boolean, screenRatio: Boolean): Rect {
+    if (screenRatio) return screenFrame(landscape, screen.width(), screen.height())
     val unit = minOf(screen.width(), screen.height()) / 70f
     val w = (unit * width).roundToInt()
     val h = (unit * height).roundToInt()

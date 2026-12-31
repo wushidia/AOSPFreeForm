@@ -43,5 +43,6 @@ internal fun Windows.launchFlymeItem(key: String, origin: RectF, wheelRight: Boo
     if (open == null) source(action.pkg, origin, wheelRight = wheelRight)
     else open.restore(wheelRight = wheelRight)
     val intent = action.intent().setPackage(action.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    app.startActivity(intent, launchOptions(onRight = wheelRight).toBundle())
+    val activity = intent.resolveActivityInfo(app.packageManager, 0)
+    app.startActivity(intent, launchOptions(activity, wheelRight).toBundle())
 }
