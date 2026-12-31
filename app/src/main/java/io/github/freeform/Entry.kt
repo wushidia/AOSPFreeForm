@@ -461,7 +461,7 @@ class Entry : XposedModule() {
         installMiniLifecycle(loader, prefs)
         installFlymeCornerInput(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
-        installImeBounds(wm)
+        installTaskState(wm)
         // BackNavigationController cancels a pending outside tap when it takes the
         // gesture. AOSP normally defers only taps *into* a freeform task.
         hook(wm.declaredMethods.first { it.name == "shouldDelayTouchOutside" }).intercept { chain ->
@@ -712,7 +712,7 @@ class Entry : XposedModule() {
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         val state = Bundle()
-        detachImeBounds()
+        detachTaskState()
         detachFlymeCornerInput()
         shell?.let { windows ->
             onMain {

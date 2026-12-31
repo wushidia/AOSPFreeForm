@@ -164,8 +164,7 @@ internal class FlymeHandleLayer(private val host: Windows) {
         return transaction.setVisibility(parent, true)
     }
 
-    // finishPin sends the task to the back before Controls draws again. Move the
-    // handlers off its leash in the same transaction that hides the MINI.
+    // Move the handlers off the task leash in the same transaction that hides the MINI.
     fun onPinned(leash: SurfaceControl, t: Transaction) {
         if (anchor === leash) update(t)
     }

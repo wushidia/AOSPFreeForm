@@ -96,8 +96,19 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     // The session default is shared, but rotation must preserve each task's own anchor.
     private var miniAnchor = 0f
     private var handleAnchor = .5f
-    // Flyme retains the full Pin window behind the much smaller SystemUITools handler.
+    internal val parkedMini
+        get() = mode == Mode.PINNED && from == Mode.MINI
+    // Only Flyme keeps a separate off-screen MINI frame behind the handle.
     private val minimizedMini = RectF()
+    private val flymeParkedMini
+        get() = host.config.flyme && parkedMini
+    // Flyme decides at release. Hyper waits until the bubble animation finishes.
+    internal var miniMinimized = false
+        private set(value) {
+            if (field == value) return
+            field = value
+            publishMiniState(value)
+        }
 
     private fun positionMinimizedMini(center: Float? = null) {
         val size = host.flymePinSize(visibleFrame, flymePinLarge)
@@ -346,7 +357,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             box.set(saved.getParcelable("box", RectF::class.java)!!)
             normal.set(saved.getParcelable("normal", RectF::class.java)!!)
             logical.set(saved.getParcelable("logical", Rect::class.java)!!)
-            if (host.config.flyme && mode == Mode.PINNED && from == Mode.MINI) {
+            if (flymeParkedMini) {
                 val frame = saved.getParcelable("minimizedMini", RectF::class.java)
                 if (frame == null || frame.isEmpty) positionMinimizedMini(box.centerY())
                 else minimizedMini.set(frame)
@@ -466,14 +477,16 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     private fun configure() {
         val density = host.app.resources.displayMetrics.densityDpi * host.config.density / 100
+        val background = mode == Mode.PINNED && !parkedMini
         change(token) {
             bounds(contentBounds)
             dpi(density)
             fullscreenActivities(true)
             noPip(true)
-            top(this@FloatingTask.mode != Mode.PINNED)
+            top(!background)
             focus(this@FloatingTask.mode == Mode.NORMAL)
         }
+        miniMinimized = parkedMini
         publishImeBounds()
     }
 
@@ -588,7 +601,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 val (top, bottom) = pinRange()
                 miniBox(right, mix(top, bottom, miniAnchor))
             } else miniBox(right, box.top)
-            Mode.PINNED -> if (host.config.flyme && from == Mode.MINI) {
+            Mode.PINNED -> if (flymeParkedMini) {
                 positionMinimizedMini()
                 pinTarget(minimizedMini.centerY())
             } else bubbleBox(right, if (host.config.flyme) handleAnchor * host.screen.height() else box.centerY())
@@ -668,7 +681,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val h = crop.height()
         // FlymePinWindowInfo keeps the minimized task at full MINI size just
         // outside the display. Only the handler uses the small on-screen box.
-        val parked = host.config.flyme && mode == Mode.PINNED && from == Mode.MINI
+        val parked = flymeParkedMini
         val frame = if (parked) minimizedMini else visual
         if (moving && host.config.flyme && mode != Mode.PINNED) {
             radius = flymeRadius(frame)
@@ -984,6 +997,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             return null
         }
         cancel()
+        miniMinimized = false
         stableStyle()
         render()
         return snap
@@ -1003,20 +1017,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         moving = true
         pinningNow = true
         stableStyle()
-        // Publish the off-screen transform before WM can show the task. The
-        // app may redraw after the drag or snap has already advanced.
+        // The Pin stayed on top while parked. Only its stacking order can change.
         host.raise(this, false)
-        val surface = leash
-        Change(token).apply {
-            top(true)
-            focus(false)
-            order(true)
-        }.commitWithFrame { transaction ->
-            transaction.use {
-                host.transforms[id]?.takeIf { frame -> frame.sc === surface }?.applyTo(it)
-                it.apply()
-            }
-        }
+        change(token) { order(true) }
     }
 
     internal fun dragMiniHandle(origin: RectF, dx: Int, dy: Int) {
@@ -1035,6 +1038,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     internal fun flingMini(snap: FlymePinSnap, vx: Float, vy: Float) {
         moving = false
+        // FlymePinWindowControllerImpl.moveWindowWithAnimation sets the flag at
+        // release. A vertical fling along the edge keeps the existing state.
+        miniMinimized = snap.minimized
         val handleStart = flymeHandle
         val startAlpha = handleAlpha
         val bounds = snap.bounds
@@ -1152,7 +1158,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     fun restore(previous: Boolean = false, wheelRight: Boolean? = null) {
         if (shellFullscreen) return
         if (mode == Mode.MINI && host.recents.leaveOverview(id)) return
-        if (host.config.flyme && previous && mode == Mode.PINNED && from == Mode.MINI) {
+        if (previous && flymeParkedMini) {
             beginMiniPull()
             flingMini(host.flymePinSnap(box), 0f, 0f)
             return
@@ -1188,7 +1194,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             focus(this@FloatingTask.mode == Mode.NORMAL)
             order(true)
         }
-        if (!host.config.flyme) publishImeBounds()
+        if (!host.config.flyme) {
+            // The task stayed visible to WM. Keep its first frame hidden until
+            // the bubble starts fading out, even when restoring straight to NORMAL.
+            if (miniMinimized) alpha = 0f
+            miniMinimized = false
+            publishImeBounds()
+        }
         host.raise(this, false)
         if (mode == Mode.NORMAL) {
             atm.call("setFocusedTask", id)
@@ -1227,7 +1239,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         alpha = 1f
         cover = 1f
         render()
-        change(token) {
+        if (parkedMini) miniMinimized = true
+        else change(token) {
             top(false)
             order(false)
         }
@@ -1414,7 +1427,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         clearHint()
         if (pinningNow && mode != Mode.PINNED) {
             mode = Mode.PINNED
-            change(token) {
+            if (!parkedMini) change(token) {
                 top(false)
                 order(false)
             }
@@ -1430,7 +1443,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             screenRatio?.let { putBoolean("screenRatio", it) }
             putFloat("miniAnchor", miniAnchor)
             putFloat("handleAnchor", handleAnchor)
-            if (mode == Mode.PINNED && from == Mode.MINI && !minimizedMini.isEmpty)
+            if (flymeParkedMini && !minimizedMini.isEmpty)
                 putParcelable("minimizedMini", RectF(minimizedMini))
             putBoolean("flymePinLarge", flymePinLarge)
             putString("mode", mode.name)
@@ -1445,6 +1458,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun dispose() {
+        miniMinimized = false
         host.relays.remove(id)
         host.iconLaunches.remove(id)
         val shellOwnsLeash = shellFullscreen && shellFinish != null

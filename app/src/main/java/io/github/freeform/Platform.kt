@@ -163,8 +163,12 @@ private val screenRatioPackages = setOf(
     "com.campmobile.snowcamera", "com.linecorp.b612.android", "com.android.bankabc",
 )
 
-// FlymeWindowModeConfig.isUnResizeApp and FlymePackageCategoryCache.isGameInner.
-// An explicit false also overrides the package list and both game declarations.
+// A custom aspect ratio alone does not identify a game for MINI playback.
+@Suppress("DEPRECATION")
+internal val ApplicationInfo.declaresGame
+    get() = category == ApplicationInfo.CATEGORY_GAME || flags and ApplicationInfo.FLAG_IS_GAME != 0
+
+// FlymeWindowModeConfig.isUnResizeApp. An explicit false overrides the package list and games.
 @Suppress("DEPRECATION")
 internal fun PackageManager.screenRatio(pkg: String, activity: ActivityInfo?): Boolean {
     val fallback = activity?.applicationInfo?.takeIf { it.packageName == pkg }
@@ -179,8 +183,7 @@ internal fun PackageManager.screenRatio(pkg: String, activity: ActivityInfo?): B
     val data = info?.metaData
     if (data?.containsKey(UN_RESIZE) == true) return data.getBoolean(UN_RESIZE)
     if (pkg in screenRatioPackages) return true
-    return info != null && (info.category == ApplicationInfo.CATEGORY_GAME ||
-        info.flags and ApplicationInfo.FLAG_IS_GAME != 0)
+    return info?.declaresGame == true
 }
 
 fun requestedDirection(request: Int?) =

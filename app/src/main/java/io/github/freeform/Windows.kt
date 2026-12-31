@@ -318,7 +318,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
-                    IME_BOUNDS -> tasks.values.forEach { it.publishImeBounds() }
+                    REQUEST_TASK_STATE -> tasks.values.forEach {
+                        it.publishImeBounds()
+                        if (it.miniMinimized) it.publishMiniState(true)
+                    }
                     Intent.ACTION_CONFIGURATION_CHANGED -> {
                         val old = Rect(screen)
                         metrics = wm.currentWindowMetrics
@@ -446,7 +449,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         app.registerReceiver(
             events,
             IntentFilter().apply {
-                addAction(IME_BOUNDS)
+                addAction(REQUEST_TASK_STATE)
                 addAction(Intent.ACTION_CONFIGURATION_CHANGED)
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
@@ -572,7 +575,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 tasks.values.last() !== task
         )
             raise(task, false)
-        if (!wasVisible && info.isVisible && task.mode == Mode.PINNED && task.settled())
+        if (!wasVisible && info.isVisible && task.mode == Mode.PINNED && !task.parkedMini && task.settled())
             task.restore()
         else task.render()
     }
