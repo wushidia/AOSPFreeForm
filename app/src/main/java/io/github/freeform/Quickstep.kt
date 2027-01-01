@@ -129,7 +129,8 @@ class Quickstep(
             }
         }
         for (m in recents.declaredMethods) when (m.name) {
-            "onGestureAnimationStart" ->
+            "onGestureAnimationStart" -> {
+                val fullscreen = fullscreenFactory(m.parameterTypes[0]) ?: continue
                 entry.hook(m).intercept { chain ->
                     val group = chain.getArg(0) ?: return@intercept chain.proceed()
                     val first = group.call("getTaskInfo1") ?: return@intercept chain.proceed()
@@ -142,10 +143,11 @@ class Quickstep(
                             ?: gesture.chooseBackground(active)
                             ?: return@intercept chain.proceed()
                     val args = chain.args.toTypedArray()
-                    args[0] = group.javaClass.call("forFullscreenTasks", task)
+                    args[0] = fullscreen(task)
                     Log.i(TAG, "overview behind freeform: ${task.taskId}")
                     chain.proceed(args)
                 }
+            }
             "applyLoadPlan" ->
                 entry.hook(m).intercept { chain ->
                     val ids = active
@@ -222,6 +224,21 @@ class Quickstep(
         prefs.registerOnSharedPreferenceChangeListener(listener)
         listen()
         Log.i(TAG, "Quickstep ready")
+    }
+
+    // R8 can remove the factory and the unused SplitBounds constructor argument.
+    private fun fullscreenFactory(type: Class<*>): ((RunningTaskInfo) -> Any)? {
+        val factory = type.declaredMethods.firstOrNull { it.name == "forFullscreenTasks" && it.parameterCount == 1 }
+        if (factory != null) return { task -> factory.invoke(null, task)!! }
+        val ctor = type.declaredConstructors.firstOrNull {
+            val args = it.parameterTypes
+            args.size in 5..6 && args[2] == List::class.java && args.last() == IntArray::class.java
+        } ?: return null
+        ctor.isAccessible = true
+        return if (ctor.parameterCount == 5)
+            { task -> ctor.newInstance(-1, -1, listOf(task), 1, null) }
+        else
+            { task -> ctor.newInstance(-1, -1, listOf(task), null, 1, null) }
     }
 
     private fun addWindowOption(menu: ViewGroup, container: Any) {

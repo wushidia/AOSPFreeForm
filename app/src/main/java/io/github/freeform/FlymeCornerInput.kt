@@ -20,6 +20,7 @@ private const val CORNER_WAIT = 80L // SystemGesture.dispatcherWaitToCheckSystem
 // Hold just the corner stream before dispatch, without blocking the input reader.
 private class FlymeCornerInput(private val service: Any) : BroadcastReceiver() {
     private val context = service.field("mContext") as Context
+    private val launcher = context.recentsPackage
     private val handler = service.field("mHandler") as Handler
     private val lock = service.field("mInputFilterLock")!!
     private val native = service.field("mNative")!!
@@ -34,14 +35,14 @@ private class FlymeCornerInput(private val service: Any) : BroadcastReceiver() {
         context.registerReceiver(this, IntentFilter(FLYME_CORNERS), "android.permission.STATUS_BAR_SERVICE",
             handler, Context.RECEIVER_EXPORTED)
         if (requestRegions) context.sendBroadcast(Intent(TO_HOME).apply {
-            setPackage(LAUNCHER)
+            setPackage(launcher)
             addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
             putExtra("event", "corners")
         }, "android.permission.STATUS_BAR_SERVICE")
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (sentFromPackage != LAUNCHER) return
+        if (sentFromPackage != launcher) return
         val left = intent.getParcelableExtra("left", RectF::class.java)
         val right = intent.getParcelableExtra("right", RectF::class.java)
         val next = if (left == null || right == null) null else CornerRegions(

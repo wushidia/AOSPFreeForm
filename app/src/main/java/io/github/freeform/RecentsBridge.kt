@@ -8,7 +8,14 @@ import android.os.*
 import android.util.Log
 import android.view.*
 
-const val LAUNCHER = "com.android.launcher3"
+internal val LAUNCHERS = setOf("com.android.launcher3", "com.google.android.apps.nexuslauncher")
+
+// Match RecentTasks.loadRecentsComponent even when a different app handles HOME.
+internal val Context.recentsPackage: String
+    get() = resources.getString(
+        resources.getIdentifier("config_recentsComponentName", "string", "android")
+    ).substringBefore('/')
+
 private const val TO_SHELL = "$PACKAGE.RECENTS"
 internal const val TO_HOME = "$PACKAGE.QUICKSTEP"
 
@@ -20,7 +27,8 @@ enum class Origin {
 // Only the initial Binder exchange crosses ActivityManager. Snapshots travel through
 // ResultReceiver so their hardware buffers never become broadcast extras.
 abstract class RecentsChannel(val app: android.app.Application) : BroadcastReceiver() {
-    private val home = app.packageName == LAUNCHER
+    private val home = app.packageName != SYSTEM_UI
+    private val target = if (home) SYSTEM_UI else app.recentsPackage
     internal var peer: ResultReceiver? = null
         private set
     private val receiver =
@@ -33,7 +41,7 @@ abstract class RecentsChannel(val app: android.app.Application) : BroadcastRecei
     private fun connect(event: String) {
         app.sendBroadcast(
             Intent(if (home) TO_SHELL else TO_HOME).apply {
-                setPackage(if (home) SYSTEM_UI else LAUNCHER)
+                setPackage(target)
                 addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
                 putExtra("event", event)
                 putExtra("receiver", receiver)

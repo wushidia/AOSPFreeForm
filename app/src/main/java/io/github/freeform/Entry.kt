@@ -38,7 +38,7 @@ class Entry : XposedModule() {
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if ((process != SYSTEM_UI && process != LAUNCHER) || !param.isFirstPackage) return
+        if ((process != SYSTEM_UI && process !in LAUNCHERS) || !param.isFirstPackage) return
         loader = param.classLoader
         val create =
             Instrumentation::class
@@ -48,7 +48,8 @@ class Entry : XposedModule() {
             val app = chain.getArg(0) as Application
             if (app.packageName == SYSTEM_UI && shell == null) install(app, null)
             val result = chain.proceed()
-            if (app.packageName == LAUNCHER && launcher == null) installDesktop(app, null)
+            if (process in LAUNCHERS && app.packageName == app.recentsPackage && launcher == null)
+                installDesktop(app, null)
             result
         }
     }
@@ -807,7 +808,7 @@ class Entry : XposedModule() {
         param.oldHookHandles.forEach { it.unhook() }
         loader = old[0] as? ClassLoader ?: return
         if (param.isSystemServer) installServer()
-        else if (process == LAUNCHER)
+        else if (process in LAUNCHERS && old[1] != null)
             onMain { installDesktop(old[1] as Application, old[2] as Bundle) }
         else if (process == SYSTEM_UI) {
             val app = old[1] as Application
