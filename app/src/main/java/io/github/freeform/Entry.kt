@@ -46,7 +46,8 @@ class Entry : XposedModule() {
             val app = chain.getArg(0) as Application
             if (app.packageName == SYSTEM_UI && shell == null) install(app, null)
             val result = chain.proceed()
-            if (app.packageName in LAUNCHERS && launcher == null) installDesktop(app, null)
+            if (process in LAUNCHERS && app.packageName == app.recentsPackage && launcher == null)
+                installDesktop(app, null)
             result
         }
     }
@@ -738,7 +739,7 @@ class Entry : XposedModule() {
         param.oldHookHandles.forEach { it.unhook() }
         loader = old[0] as? ClassLoader ?: return
         if (param.isSystemServer) installServer()
-        else if (process in LAUNCHERS)
+        else if (process in LAUNCHERS && old[1] != null)
             onMain { installDesktop(old[1] as Application, old[2] as Bundle) }
         else if (process == SYSTEM_UI) {
             val app = old[1] as Application
