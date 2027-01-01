@@ -525,6 +525,7 @@ class Entry : XposedModule() {
 
     private fun installServer() {
         val prefs = getRemotePreferences(GROUP)
+        installSplitTasks(prefs)
         installAppLinks(prefs)
         installWindowBars(loader, prefs)
         installMiniLifecycle(loader, prefs)
@@ -617,6 +618,61 @@ class Entry : XposedModule() {
                 }
                 result
             }
+    }
+
+    private fun installSplitTasks(prefs: SharedPreferences) {
+        val taskClass = loader.loadClass("com.android.server.wm.Task")
+        val container = loader.loadClass("com.android.server.wm.ConfigurationContainer")
+
+        fun Any.standardLeaf() = call("getDisplayId") == 0 && call("getActivityType") == 1 &&
+            call("isLeafTask") == true
+
+        fun Any.inSplitStage(): Boolean {
+            val stage = call("getParent")?.call("asTask") ?: return false
+            if (stage.call("getWindowingMode") != 6 || stage.field("mCreatedByOrganizer") != true)
+                return false
+            val root = stage.call("getParent")?.call("asTask") ?: return false
+            return root.call("getWindowingMode") == 1 && root.field("mCreatedByOrganizer") == true
+        }
+
+        // WCT may apply fullscreen before setAlwaysOnTop(false). In fullscreen
+        // isAlwaysOnTop() is already false, but the requested ON survives into split.
+        fun clearStaleTop(task: Any) {
+            val requested = task.call("getRequestedOverrideConfiguration") as Configuration
+            if (requested.field("windowConfiguration")!!.field("mAlwaysOnTop") != 1) return
+            if (!task.standardLeaf()) return
+            val fullscreen = task.call("getWindowingMode") == 1 && task.call("isRootTask") == true
+            if (!fullscreen && !task.inSplitStage()) return
+            val updated = Configuration(requested)
+            updated.field("windowConfiguration")!!.call("unsetAlwaysOnTop")
+            task.call("onRequestedOverrideConfigurationChanged", updated)
+        }
+
+        hook(taskClass.getDeclaredMethod("onParentChanged", container, container)).intercept { chain ->
+            val result = chain.proceed()
+            if (chain.getArg(0) != null && prefs.getBoolean("enabled", true))
+                clearStaleTop(chain.thisObject!!)
+            result
+        }
+        hook(taskClass.getDeclaredMethod("setAlwaysOnTop", Boolean::class.javaPrimitiveType))
+            .intercept { chain ->
+                if (!prefs.getBoolean("enabled", true)) return@intercept chain.proceed()
+                val task = chain.thisObject!!
+                if (chain.getArg(0) == true) {
+                    if (task.standardLeaf() && task.inSplitStage()) null else chain.proceed()
+                } else {
+                    // Let Task perform its normal z-order update first.
+                    val result = chain.proceed()
+                    clearStaleTop(task)
+                    result
+                }
+            }
+
+        // After hot reload, repair existing tasks once and leave Recents policy to WM.
+        val wm = Class.forName("android.os.ServiceManager").call("checkService", Context.WINDOW_SERVICE)
+        if (wm != null && prefs.getBoolean("enabled", true)) synchronized(wm.field("mGlobalLock")!!) {
+            wm.field("mRoot")!!.call("forAllLeafTasks", java.util.function.Consumer<Any>(::clearStaleTop), true)
+        }
     }
 
     private fun installAppLinks(prefs: SharedPreferences) {
