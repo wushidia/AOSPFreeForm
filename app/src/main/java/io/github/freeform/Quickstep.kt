@@ -103,23 +103,14 @@ class Quickstep(
                 ?.declaredMethods?.filter { it.name == "createOtherActivityInputConsumer" }
                 ?.forEach { entry.deoptimize(it) }
         }
-        // Suppress launcher's FloatingIconView fly-to-icon animation when a recents
-        // swipe commits to a mini freeform window instead of returning home.
-        runCatching { loader.loadClass(prefix + "LauncherSwipeHandlerV2") }
-            .getOrNull()
-            ?.let { cls ->
-                cls.declaredMethods
-                    .filter { it.name == "findWorkspaceView" }
-                    .forEach { method ->
-                        entry.hook(method).intercept { chain ->
-                            if (enabled && gesture.suppressHomeIcon(chain.thisObject!!)) null
-                            else chain.proceed()
-                        }
-                    }
-                cls.declaredMethods
-                    .filter { it.name == "createHomeAnimationFactory" }
-                    .forEach { entry.deoptimize(it) }
+        // A mini-window gesture still targets HOME, but has no workspace icon destination.
+        val swipe = loader.loadClass(prefix + "LauncherSwipeHandlerV2")
+        for (method in swipe.declaredMethods) when (method.name) {
+            "findWorkspaceView" -> entry.hook(method).intercept { chain ->
+                if (enabled && gesture.suppressHomeIcon(chain.thisObject!!)) null else chain.proceed()
             }
+            "createHomeAnimationFactory" -> entry.deoptimize(method)
+        }
         val handler = loader.loadClass(prefix + "AbsSwipeUpHandler")
         val simulator = loader.loadClass(prefix + "util.TaskViewSimulator")
         val home = loader.loadClass(prefix + "SwipeUpAnimationLogic\$SpringAnimationRunner")
@@ -523,11 +514,7 @@ private class OverviewGesture(private val host: Quickstep) {
 
     private val expire = Runnable { cancel() }
 
-    fun suppressHomeIcon(interaction: Any): Boolean {
-        val hit = chosen == 1 && interaction === handler
-        if (hit) Log.i(TAG, "suppress home icon for mini task=$taskId")
-        return hit
-    }
+    fun suppressHomeIcon(interaction: Any) = chosen == 1 && interaction === handler
 
     fun end(interaction: Any): String? {
         if (interaction !== handler || !entered) return null
