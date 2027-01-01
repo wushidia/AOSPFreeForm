@@ -3,11 +3,55 @@ package io.github.freeform
 import android.app.ActivityManager.RunningTaskInfo
 import android.graphics.*
 import android.os.Handler
+import android.util.SparseArray
 import java.util.Optional
 
 data class Pane(val id: Int, val position: Int, val bounds: RectF, val focused: Boolean)
 
 class Split(private val host: Windows) {
+    // Android 17 sends the old pair out in a follow-up TRANSIT_SPLIT_CANCEL.
+    // Only bring the root forward if both stages are replacing children.
+    internal fun installPairSwitch(entry: Entry, loader: ClassLoader) {
+        val shell = "com.android.wm.shell."
+        val coordinator = loader.loadClass(shell + "splitscreen.StageCoordinator")
+        val operator = coordinator.declaredFields.firstOrNull { it.name == "mStageOrderOperator" }
+            ?.apply { isAccessible = true }
+        val transitions = shell + "transition.Transitions"
+        val start = loader.loadClass(transitions).getDeclaredMethod(
+            "startTransition", Int::class.javaPrimitiveType,
+            Class.forName("android.window.WindowContainerTransaction"),
+            loader.loadClass(transitions + "\$TransitionHandler"),
+        )
+        entry.hook(start).intercept { chain ->
+            val handler = chain.getArg(2)
+            if (chain.getArg(0) == 1026 && host.config.enabled && handler?.javaClass == coordinator) {
+                val wct = chain.getArg(1)!!
+                val stages = operator?.get(handler)?.call("getActiveStages") as? List<*>
+                    ?: listOf(handler.field("mMainStage"), handler.field("mSideStage"))
+                if (replacesPair(wct, stages)) {
+                    val root = handler.field("mSplitRootTaskInfo") as RunningTaskInfo
+                    wct.call("reorder", root.tokenHandle, true)
+                }
+            }
+            chain.proceed()
+        }
+    }
+
+    private fun replacesPair(wct: Any, stages: List<*>): Boolean {
+        if (stages.size != 2) return false
+        val removed = (wct.call("getHierarchyOps") as List<*>).mapNotNull { op ->
+            if (op!!.call("isReparent") == true && op.call("getNewParent") == null &&
+                op.call("getToTop") == false) op.call("getContainer") else null
+        }
+        return stages.all { stage ->
+            val children = stage!!.field("mChildrenTaskInfo") as SparseArray<*>
+            val leaving = (0 until children.size()).count { i ->
+                children.valueAt(i)!!.field("token")!!.call("asBinder") in removed
+            }
+            leaving in 1 until children.size()
+        }
+    }
+
     private val controller by lazy {
         val component = host.wmComponent ?: return@lazy null
         val impl =
