@@ -147,6 +147,7 @@ class Entry : XposedModule() {
             }
             chain.proceed()
         }
+        if (Build.VERSION.SDK_INT >= 37) windows.split.installPairSwitch(this, loader)
         val recents = loader.loadClass(prefix + "recents.RecentsTransitionHandler")
         for (method in recents.declaredMethods.filter { it.name == "startRecentsTransition" }) {
             hook(method).intercept { chain ->
