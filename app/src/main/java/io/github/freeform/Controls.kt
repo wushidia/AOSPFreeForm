@@ -38,7 +38,7 @@ class Controls(val host: Windows) : View(host.app) {
     private val menu = CaptionMenu(host, ::changed)
     private val flyme = FlymeControls(host)
     internal val handles = FlymeHandleLayer(host)
-    private val dim = FlymeDimWindow(host, ::detachIfIdle)
+    internal val dim = FlymeDimWindow(host, ::detachIfIdle)
 
     private fun dp(n: Int) = host.dp(n).toFloat()
 

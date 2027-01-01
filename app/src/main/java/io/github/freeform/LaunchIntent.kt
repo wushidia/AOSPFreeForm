@@ -14,12 +14,21 @@ private val loginEntry =
 // Activity keeps the original Intent, including any caller-defined identifier.
 const val PANEL_ID = "$PACKAGE.panel"
 const val SHARE_RELAY_ID = "$PACKAGE.shareRelay"
+internal const val CONVERSATION_ID = "$PACKAGE.conversation"
 
 val Intent.temporaryWindow: Boolean
-    get() = identifier == PANEL_ID || identifier == SHARE_RELAY_ID
+    get() = identifier == PANEL_ID || identifier == SHARE_RELAY_ID || identifier == CONVERSATION_ID
+
+// Embedded document activities lay out their own toolbar from the first pixel.
+private const val ALLOW_EMBEDDED = Int.MIN_VALUE // ActivityInfo.FLAG_ALLOW_EMBEDDED
+internal val ActivityInfo.embeddedDocument: Boolean
+    get() = flags and ALLOW_EMBEDDED != 0 && documentLaunchMode == ActivityInfo.DOCUMENT_LAUNCH_ALWAYS
 
 val Intent.shareRequest: Boolean
     get() = action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE
+
+internal val Intent.isAppLink: Boolean
+    get() = action == Intent.ACTION_VIEW && data != null
 
 private fun Set<String>.oauthRequest() =
     "client_id" in this &&

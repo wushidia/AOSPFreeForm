@@ -1,5 +1,6 @@
 package io.github.freeform
 
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Rect
@@ -10,6 +11,10 @@ import io.github.libxposed.api.XposedModule
 import kotlin.math.roundToInt
 
 internal val localBarTypes = Type.statusBars() or Type.navigationBars() or Type.captionBar()
+private const val SUPPRESS_SCRIM = 1 // InsetsSource.FLAG_SUPPRESS_SCRIM
+
+private fun Any.isConversationWindow() =
+    (call("getBaseIntent") as? Intent)?.identifier == CONVERSATION_ID
 
 // The Activity sees a fullscreen viewport, but the parent Task still owns its
 // freeform mode. Physical bars belong to the display behind that task.
@@ -33,14 +38,12 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         it.name == "mNonDecorInsets" || it.name == "mOverrideNonDecorInsets"
     }.apply { isAccessible = true }
 
-    fun floating(target: Any?): Any? {
-        val task = target?.call("getTask") ?: return null
-        return task.takeIf {
-            it.call("inFreeformWindowingMode") == true &&
-                it.call("getDisplayId") == 0 &&
-                it.call("isActivityTypeStandardOrUndefined") == true &&
-                prefs.getBoolean("enabled", true)
-        }
+    fun managed(task: Any) = task.call("getDisplayId") == 0 &&
+        task.call("isActivityTypeStandardOrUndefined") == true &&
+        prefs.getBoolean("enabled", true)
+
+    fun floating(target: Any?) = target?.call("getTask")?.takeIf {
+        it.call("inFreeformWindowingMode") == true && managed(it)
     }
 
     fun statusHeight(display: Any, rotation: Int): Int {
@@ -84,7 +87,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
             val policy = display.call("getDisplayPolicy")!!
             val decor = policy.call("getDecorInsetsInfo", 0, w, h)
             val bottom = (nonDecor.get(decor) as Rect).bottom
-            val top = if (screenRatio) 0 else statusHeight(display, 0)
+            val top = if (screenRatio || task.isConversationWindow()) 0 else statusHeight(display, 0)
             if (!screenRatio) bounds.bottom += top + bottom
             win.call("setAppBounds", Rect(bounds.left, bounds.top + top, bounds.right, bounds.bottom - bottom))
             result
@@ -118,18 +121,31 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         out.call("addSource", adjusted)
     }
 
-    fun localInsets(task: Any, target: Any?, original: Any): Any {
+    fun taskInsets(task: Any, target: Any?, original: Any): Any {
+        val floating = task.call("inFreeformWindowingMode") == true
+        if (!floating && original.call("peekSource", imeId)?.call("isVisible") != true) return original
+        if (!managed(task)) return original
+        val display = task.call("getDisplayContent") ?: return original
+        // A freeform task and its fullscreen sibling can share a process. Only
+        // the task receiving input should move its editor above the keyboard.
+        val imeTask = display.call("getImeInputTarget")?.call("getWindowState")?.call("getTask")
+        if (!floating) {
+            if (imeTask?.call("inFreeformWindowingMode") != true) return original
+            return newState.newInstance().also { copyTypes.invoke(it, original, Type.ime().inv()) }
+        }
         val out = newState.newInstance()
-        copyTypes.invoke(out, original, Type.ime())
+        copyTypes.invoke(out, original, if (imeTask === task) Type.ime() else 0)
         out.call("setDisplayCutout", noCutout)
         val bounds = task.call("getBounds") as Rect
-        val display = task.call("getDisplayContent")!!
         val density = (display.call("getConfiguration") as Configuration).densityDpi / 160f
         val flyme = prefs.getString("theme", "original") == "flyme"
+        val conversation = task.isConversationWindow()
         val client = if (flyme) (task.call("getConfiguration") as Configuration).flymeFrame() else null
         localIme(out, task, display, bounds, density, flyme, client)
         fun add(type: Int, y: Int, bottom: Int) {
             val bar = out.call("getOrCreateSource", ids[type], type)!!
+            // Keep the editor above the gesture handle without DecorView's contrast strip.
+            if (conversation && type == nav) bar.call("setFlags", SUPPRESS_SCRIM, SUPPRESS_SCRIM)
             bar.call("setFrame", bounds.left, y, bounds.right, bottom)
             bar.call("setVisible", bottom > y)
             if (flyme) bar.call("setVisibleFrame", bar.call("getFrame"))
@@ -141,6 +157,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         if (flyme) {
             val landscape = bounds.width() > bounds.height()
             val top = when {
+                conversation -> 0
                 !landscape -> client?.crop?.top?.takeIf { it > 0 } ?: statusHeight(display, 0)
                 bounds.width() == maxOf(area.width(), area.height()) &&
                     bounds.height() == minOf(area.width(), area.height()) -> 0
@@ -171,16 +188,29 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         .intercept { chain ->
             val result = chain.proceed()!!
             val target = chain.getArg(0)!!
-            val task = floating(target) ?: return@intercept result
-            localInsets(task, target, result)
+            val task = target.call("getTask") ?: return@intercept result
+            taskInsets(task, target, result)
         }
     hook(policy.declaredMethods.first { it.name == "getInsetsForWindowMetrics" }).intercept { chain
         ->
         val result = chain.proceed()
         val token = chain.getArg(0)?.call("asActivityRecord")
-        val task = floating(token) ?: return@intercept result
+        val task = token?.call("getTask") ?: return@intercept result
         val out = chain.getArg(1)!!
-        out.call("set", localInsets(task, token?.call("findMainWindow"), out))
+        val adjusted = taskInsets(task, token.call("findMainWindow"), out)
+        if (adjusted !== out) out.call("set", adjusted)
+        result
+    }
+    // Switching editors can leave the keyboard open at exactly the same height.
+    val displayClass = loader.loadClass("com.android.server.wm.DisplayContent")
+    hook(displayClass.declaredMethods.first { it.name == "setImeInputTarget" }).intercept { chain ->
+        val old = chain.thisObject!!.call("getImeInputTarget")?.call("getWindowState")
+        val result = chain.proceed()
+        val next = chain.getArg(0)?.call("getWindowState")
+        if (old !== next && (floating(old) != null || floating(next) != null)) {
+            old?.call("notifyInsetsChanged")
+            next?.call("notifyInsetsChanged")
+        }
         result
     }
     // A local visibility change need not move either physical system bar.

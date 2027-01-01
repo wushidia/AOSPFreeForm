@@ -724,6 +724,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val transaction = SurfaceControl.Transaction()
         t.applyTo(transaction)
         caption.apply(transaction, t)
+        if (host.config.flyme && exiting && !expanding) host.decor.dim.onClosing(this, transaction)
         if (host.config.flyme && mode == Mode.PINNED) host.decor.handles.onPinned(leash, transaction)
         val highRate = host.config.flyme && animatingFrame
         if (highRate != rateRequested) {
@@ -1351,6 +1352,20 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 return@finish
             }
             host.transforms.remove(id)
+            if (close && host.config.flyme && host.tasks.values.any { it.dimsBackground }) {
+                // Restoring alpha and scale before WM reorders the task exposes a
+                // fullscreen frame behind the next window. Commit both together.
+                val outgoing = leash.copyForTask()
+                reset().commitWithFrame { frame ->
+                    frame.use {
+                        resetSurface(it, outgoing)
+                        it.apply()
+                    }
+                    outgoing.release()
+                }
+                dispose(restoreSurface = false)
+                return@finish
+            }
             if (split != null) host.split.enter(info, split, target, reset()) else reset().commit()
             dispose()
         }
@@ -1445,7 +1460,18 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
     }
 
-    fun dispose() {
+    private fun resetSurface(t: SurfaceControl.Transaction, surface: SurfaceControl) {
+        t.setLayer(surface, 0)
+            .setScale(surface, 1f, 1f)
+            .setAlpha(surface, 1f)
+            .setCrop(surface, null)
+            .setPosition(surface, 0f, 0f)
+        t.call("setCornerRadius", surface, 0f)
+        t.call("setShadowRadius", surface, 0f)
+        if (mode == Mode.PINNED) t.setVisibility(surface, true)
+    }
+
+    fun dispose(restoreSurface: Boolean = true) {
         miniMinimized = false
         host.relays.remove(id)
         host.iconLaunches.remove(id)
@@ -1455,16 +1481,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         host.transforms.remove(id)
         host.tasks.remove(id)
         host.recents.sync()
-        if (leash.isValid && !shellOwnsLeash && !removing && !(temporary && exiting && !expanding))
+        if (restoreSurface && leash.isValid && !shellOwnsLeash && !removing && !(temporary && exiting && !expanding))
             SurfaceControl.Transaction().use {
-                it.setLayer(leash, 0)
-                    .setScale(leash, 1f, 1f)
-                    .setAlpha(leash, 1f)
-                    .setCrop(leash, null)
-                    .setPosition(leash, 0f, 0f)
-                it.call("setCornerRadius", leash, 0f)
-                it.call("setShadowRadius", leash, 0f)
-                if (mode == Mode.PINNED) it.setVisibility(leash, true)
+                resetSurface(it, leash)
                 it.apply()
             }
         leash.release()

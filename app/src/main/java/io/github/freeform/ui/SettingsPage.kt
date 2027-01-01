@@ -13,6 +13,11 @@ import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 
+internal const val FOREGROUND_NOTIFICATION = "前台应用的通知"
+internal val notificationModes = listOf("全屏打开", "独立小窗")
+internal val Config.notificationSummary: String
+    get() = if (separateNotification) "保留当前页面，另开小窗查看" else "在当前全屏窗口中查看"
+
 @Composable
 fun SettingsPage(
     config: Config,
@@ -162,6 +167,16 @@ fun SettingsPage(
                     TogglePreference("下拉悬浮通知打开小窗", config.headsUp) {
                         edit(config.copy(headsUp = it))
                     }
+                },
+                CardItem("foregroundNotification") {
+                    GlassDropdownPreference(
+                        title = FOREGROUND_NOTIFICATION,
+                        summary = config.notificationSummary,
+                        items = notificationModes,
+                        selectedIndex = if (config.separateNotification) 1 else 0,
+                        onSelectedIndexChange = { edit(config.copy(separateNotification = it == 1)) },
+                        backdrop = LocalPageBackdrop.current,
+                    )
                 },
                 CardItem("ongoingNotifications") {
                     TogglePreference("允许在常驻通知中显示小窗打开按钮", config.ongoingNotifications) {

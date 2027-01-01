@@ -1,6 +1,7 @@
 package io.github.freeform
 
 import android.graphics.Rect
+import android.view.CompositionSamplingListener
 import android.view.SurfaceControl
 import android.view.SurfaceControl.Transaction
 import android.view.WindowInsetsController
@@ -70,6 +71,29 @@ class TaskCaption(private val task: FloatingTask) {
     private var dotAlpha = 1f
     private var appearance = -1
     private var last: Transform? = null
+    private var barArea: Rect? = null
+    private var sampler: CompositionSamplingListener? = null
+    private var darkBar: Boolean? = null
+
+    // The app's navigation appearance can differ from the actual background.
+    // Sample just the area underneath the handle, excluding the handle itself.
+    private fun sampleBar(area: Rect?) {
+        if (area == barArea) return
+        sampler?.destroy()
+        sampler = null
+        barArea = area
+        if (area == null) return
+        val listener = object : CompositionSamplingListener(task.host.app.mainExecutor) {
+            override fun onSampleCollected(medianLuma: Float) {
+                val dark = medianLuma > .5f
+                if (sampler !== this || darkBar == dark) return
+                darkBar = dark
+                redraw()
+            }
+        }
+        sampler = listener
+        CompositionSamplingListener.register(listener, 0, bar, area)
+    }
 
     fun focus(value: Boolean) {
         if (focused == value) return
@@ -101,6 +125,7 @@ class TaskCaption(private val task: FloatingTask) {
     }
 
     fun hide(t: Transaction) {
+        sampleBar(null)
         for (layer in roots) if (layer.isValid) t.setVisibility(layer, false)
     }
 
@@ -121,7 +146,13 @@ class TaskCaption(private val task: FloatingTask) {
             last = null
             return
         }
-        val flags = task.info.taskDescription?.call("getSystemBarsAppearance") as? Int ?: 0
+        var flags = task.info.taskDescription?.call("getSystemBarsAppearance") as? Int ?: 0
+        val sampled = darkBar
+        if (sampled != null || task.info.baseIntent.identifier == CONVERSATION_ID) {
+            val light = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val dark = sampled ?: !task.host.app.resources.configuration.isNightModeActive
+            flags = if (dark) flags or light else flags and light.inv()
+        }
         if (flags != appearance) {
             appearance = flags
             for (layer in roots) {
@@ -159,14 +190,22 @@ class TaskCaption(private val task: FloatingTask) {
         val opacity =
             if (task.host.typing && task.info.focused) 0f
             else task.decorAlpha * mix(31f, 102f, level) / 255
-        t.setPosition(bar, (w - bw / frame.sx) / 2, h - (space - top + d / frame.sy) / 2)
+        val x = (w - bw / frame.sx) / 2
+        val y = h - (space - top + d / frame.sy) / 2
+        t.setPosition(bar, x, y)
             .setScale(bar, 1 / frame.sx, 1 / frame.sy)
             .setCrop(bar, Rect(0, 0, bw, d))
             .setAlpha(bar, opacity)
         last = frame
+        if (frame.visible && opacity > 0f && !task.inMotion) {
+            val left = (frame.x + x * frame.sx).roundToInt()
+            val upper = (frame.y + y * frame.sy).roundToInt()
+            sampleBar(Rect(left, upper, left + bw, upper + d).takeIf { it.intersect(task.host.screen) })
+        } else sampleBar(null)
     }
 
     fun release() {
+        sampleBar(null)
         reveal.stop()
         fade.stop()
         last = null

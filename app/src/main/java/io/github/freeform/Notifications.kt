@@ -2,14 +2,20 @@ package io.github.freeform
 
 import android.app.*
 import android.app.ActivityManager.RunningTaskInfo
+import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.ResolveInfo
 import android.graphics.*
 import android.os.Binder
 import android.os.IBinder
+import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.view.*
 import android.widget.ImageView
 import java.util.WeakHashMap
+
+internal const val NOTIFICATION_SOURCE = 2 // ActivityOptions.SourceInfo.TYPE_NOTIFICATION
+internal const val NEW_NOTIFICATION_TASK = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK
 
 class Notifications(private val host: Windows) {
     private val resources by lazy { host.app.packageManager.getResourcesForApplication(PACKAGE) }
@@ -26,27 +32,24 @@ class Notifications(private val host: Windows) {
 
     private fun androidId(name: String) = host.app.resources.getIdentifier(name, "id", "android")
 
-    private fun eligible(sbn: StatusBarNotification?): PendingIntent? {
+    private fun eligible(sbn: StatusBarNotification?): Boolean {
         if (
             sbn == null ||
                 !host.config.enabled ||
                 !host.config.ongoingNotifications && !sbn.isClearable
         )
-            return null
+            return false
         val n = sbn.notification
         // Chat apps can attach bubble metadata even when this is an ordinary banner.
-        val bubble = if (host.config.flyme) n.flags and Notification.FLAG_BUBBLE != 0
-            else n.bubbleMetadata != null
         if (
             n.fullScreenIntent != null ||
                 n.category == Notification.CATEGORY_CALL ||
                 n.category == Notification.CATEGORY_ALARM ||
-                bubble
+                n.flags and Notification.FLAG_BUBBLE != 0
         )
-            return null
-        return n.contentIntent?.takeIf {
-            it.isActivity && it.creatorUserHandle == android.os.Process.myUserHandle()
-        }
+            return false
+        val intent = n.contentIntent ?: return false
+        return intent.isActivity && intent.creatorUserHandle == android.os.Process.myUserHandle()
     }
 
     private fun isBanner(row: View): Boolean {
@@ -64,7 +67,7 @@ class Notifications(private val host: Windows) {
     private fun headsUp(row: View): StatusBarNotification? {
         if (host.config.flyme || !host.config.headsUp || !isBanner(row)) return null
         val content = row.field("mPrivateLayout") as? View ?: return null
-        return notificationOf(content)?.takeIf { eligible(it) != null }
+        return notificationOf(content)?.takeIf(::eligible)
     }
 
     private fun unbind(button: ImageView) {
@@ -82,22 +85,22 @@ class Notifications(private val host: Windows) {
             layout.findViewById<View>(containerId) ?: layout.findViewById<View>(legacyId) ?: return
         unbind(button)
         if (button.visibility == View.VISIBLE) return
-        if (host.config.flyme || !host.config.notification || eligible(notificationOf(content)) == null) return
+        if (host.config.flyme || !host.config.notification || !eligible(notificationOf(content))) return
         buttons[button] = container.visibility
         button.setImageDrawable(resources.getDrawable(R.drawable.ic_window, null))
         button.contentDescription = "小窗打开"
         button.setOnClickListener {
             if (host.config.flyme || !host.config.notification || !host.active()) return@setOnClickListener
             val sbn = notificationOf(content) ?: return@setOnClickListener
-            val intent = eligible(sbn) ?: return@setOnClickListener
+            if (!eligible(sbn)) return@setOnClickListener
             val rect = Rect()
             if (!layout.getGlobalVisibleRect(rect)) return@setOnClickListener
             val row = content.field("mContainingNotification") as View
             if (isBanner(row)) {
-                if (launch(intent, RectF(rect))) dismissBanner(row, sbn.key)
+                if (launch(row, sbn, RectF(rect))) dismissBanner(row, sbn.key)
             } else {
                 host.collapse()
-                launch(intent, RectF(rect))
+                launch(row, sbn, RectF(rect))
             }
         }
         button.visibility = View.VISIBLE
@@ -133,29 +136,72 @@ class Notifications(private val host: Windows) {
     @Volatile private var cookie: IBinder? = null
     private var source: RectF? = null
     private val timeout = Runnable { finishLaunch() }
+    private data class Opening(val row: View, val sbn: StatusBarNotification)
+    private var dismissOnOpen: Opening? = null
 
-    private fun launchOptions(rect: RectF, intent: PendingIntent, explicitLaunch: Boolean = true): android.os.Bundle {
+    private fun dismissOpened(opening: Opening) {
+        val (row, original) = opening
+        if (!original.isClearable || original.isOngoing) return
+        host.main.post {
+            // The same row and key can already represent a newer message.
+            val content = row.field("mPrivateLayout") as? View ?: return@post
+            val current = notificationOf(content) ?: return@post
+            if (current.key != original.key || current.postTime != original.postTime) return@post
+            if (row.call("isSummaryWithChildren") == true || row.call("canViewBeDismissed") != true)
+                return@post
+            row.call("performDismiss", false)
+        }
+    }
+
+    private data class Prepared(val intent: PendingIntent, val options: android.os.Bundle, val fullscreen: Boolean)
+
+    private fun prepareLaunch(
+        rect: RectF, opening: Opening, explicitLaunch: Boolean,
+    ): Prepared {
+        val notification = opening.sbn.notification
+        val intent = notification.contentIntent
         // For a chooser, wait for the task callback to pick the package.
         val activity = runCatching {
             val targets = intent.call("queryIntentComponents", 0) as List<*>
             (targets.singleOrNull() as? ResolveInfo)?.activityInfo
         }.getOrNull()
-        // Hyper keeps its default launch frame for ordinary notifications.
-        val opts = host.launchOptions(activity?.takeIf { !explicitLaunch || host.screenRatio(it.packageName, it) })
+        val sameApp = activity != null && host.foreground()?.topActivity?.packageName == activity.packageName
+        val fullscreen = sameApp && !host.config.separateNotification
+        val opts = if (fullscreen) ActivityOptions.makeBasic() else
+            host.launchOptions(activity?.takeIf { !explicitLaunch || host.screenRatio(it.packageName, it) })
         if (explicitLaunch) opts.pendingIntentBackgroundActivityStartMode =
             ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+        if (fullscreen) {
+            opts.call("setLaunchWindowingMode", 1)
+            if (explicitLaunch) pull.clear()
+            return Prepared(intent, opts.toBundle(), fullscreen = true)
+        }
+        // A singleTask entry can reset the app's entire navigation stack. Prefer
+        // the conversation activity supplied for this exact notification.
+        val conversation = if (sameApp && activity?.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK)
+            notification.bubbleMetadata?.intent?.takeIf { it.isActivity && it.creatorUid == intent.creatorUid }
+        else null
+        if (sameApp) {
+            // PendingIntentRecord applies these flags even to immutable content intents.
+            opts.call("setPendingIntentLaunchFlags", NEW_NOTIFICATION_TASK)
+            opts.call("setSourceInfo", NOTIFICATION_SOURCE, SystemClock.uptimeMillis())
+        }
         val token = Binder()
         setCookie.invoke(opts, token)
         source = rect
+        dismissOnOpen = if (sameApp) opening else null
         cookie = token
         host.main.removeCallbacks(timeout)
         host.main.postDelayed(timeout, 2000)
-        return opts.toBundle()
+        return Prepared(conversation ?: intent, opts.toBundle(), fullscreen = false)
     }
 
-    private fun launch(intent: PendingIntent, rect: RectF): Boolean {
+    private fun launch(row: View, sbn: StatusBarNotification, rect: RectF): Boolean {
         return try {
-            intent.send(host.app, 0, null, null, null, null, launchOptions(rect, intent))
+            val opening = Opening(row, sbn)
+            val (intent, options, fullscreen) = prepareLaunch(rect, opening, explicitLaunch = true)
+            intent.send(host.app, 0, null, null, null, null, options)
+            if (fullscreen) dismissOpened(opening)
             true
         } catch (_: PendingIntent.CanceledException) {
             finishLaunch()
@@ -171,6 +217,7 @@ class Notifications(private val host: Windows) {
     fun take(info: RunningTaskInfo): Launch? {
         if (!matches(info)) return null
         val result = Launch(RectF(source!!), notification = true, notificationIcon = pull.icon)
+        dismissOnOpen?.let(::dismissOpened)
         finishLaunch()
         return result
     }
@@ -179,6 +226,7 @@ class Notifications(private val host: Windows) {
         host.main.removeCallbacks(timeout)
         cookie = null
         source = null
+        dismissOnOpen = null
         pull.clear()
     }
 
@@ -211,24 +259,23 @@ class Notifications(private val host: Windows) {
     }
 
     // Let SystemUI validate the row, dismiss the shade and handle auto-cancel.
-    // Modify only the content intent SystemUI actually sends for this click.
+    // Match the original content intent before selecting the conversation entry.
     private fun installFlymeClick(entry: Entry, loader: ClassLoader) {
         val click = Class.forName("com.android.systemui.statusbar.notification.NotificationClicker", false, loader)
             .getDeclaredMethod("onClick", View::class.java)
         val send = PendingIntent::class.java.declaredMethods.first {
             it.name == "sendAndReturnResult" && it.parameterCount == 7
         }
-        class Click(val intent: PendingIntent)
-        val pending = java.util.concurrent.atomic.AtomicReference<Click?>()
+        val pending = java.util.concurrent.atomic.AtomicReference<Opening?>()
         entry.hook(click).intercept { chain ->
             pending.set(null)
             val row = chain.getArg(0) as? View
             // SystemUI unpins the banner before sending its PendingIntent.
             if (row != null && rowType.isInstance(row) && flymeClickEnabled() && isBanner(row)) {
                 val layout = row.field("mPrivateLayout") as? View
-                val intent = layout?.let { eligible(notificationOf(it)) }
-                if (intent != null) {
-                    val current = Click(intent)
+                val sbn = layout?.let(notificationOf)
+                if (sbn != null && eligible(sbn)) {
+                    val current = Opening(row, sbn)
                     pending.set(current)
                     host.main.postDelayed({ pending.compareAndSet(current, null) }, 1500)
                 }
@@ -237,14 +284,18 @@ class Notifications(private val host: Windows) {
         }
         entry.hook(send).intercept { chain ->
             val current = pending.get()
-            if (current == null || current.intent != chain.thisObject || !pending.compareAndSet(current, null) ||
-                !flymeClickEnabled()) return@intercept chain.proceed()
+            if (current == null || current.sbn.notification.contentIntent != chain.thisObject ||
+                !pending.compareAndSet(current, null) || !flymeClickEnabled()) return@intercept chain.proceed()
             val args = chain.args.toTypedArray()
             val options = android.os.Bundle()
             (args[6] as? android.os.Bundle)?.let(options::putAll)
-            options.putAll(launchOptions(RectF(), current.intent, explicitLaunch = false))
+            val (intent, launch, fullscreen) = prepareLaunch(RectF(), current, explicitLaunch = false)
+            options.putAll(launch)
             args[6] = options
-            chain.proceed(args)
+            val result = if (intent == chain.thisObject) chain.proceed(args) else chain.proceedWith(intent, args)
+            // ActivityManager's successful start results are 0 through 99.
+            if (fullscreen && (result as Int) in 0..99) dismissOpened(current)
+            result
         }
     }
 
@@ -342,7 +393,7 @@ class Notifications(private val host: Windows) {
                         if (
                             current?.key == key &&
                                 host.active() &&
-                                launch(current.notification.contentIntent, rect)
+                                launch(row, current, rect)
                         ) {
                             dismissBanner(row, key)
                         } else pull.clear()

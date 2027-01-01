@@ -31,9 +31,12 @@ fun FlymeModulePage(config: Config, edit: (Config) -> Unit) {
     var page by remember { mutableIntStateOf(0) }
     val night = isSystemInDarkTheme()
     var choosingTheme by remember { mutableStateOf(false) }
-    if (choosingTheme) FlymeThemeSelector(
+    if (choosingTheme) FlymeChoiceDialog(
+        title = "小窗主题",
+        items = listOf("Flyme", "HyperOS"),
+        selectedIndex = 0,
         dismiss = { choosingTheme = false },
-        hyperOS = { choosingTheme = false; edit(config.copy(theme = "original")) },
+        onSelect = { edit(config.copy(theme = "original")) },
     )
     val current by rememberUpdatedState(config)
     val update by rememberUpdatedState(edit)

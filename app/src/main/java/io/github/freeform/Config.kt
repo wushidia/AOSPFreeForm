@@ -43,6 +43,7 @@ data class Config(
     val flymeLandscapeNotification: Boolean = true,
     val flymeMultiRing: Boolean = false,
     val flymeRightWindow: Boolean = true,
+    val separateNotification: Boolean = true,
 ) {
     val flyme get() = theme == "flyme"
 
@@ -70,6 +71,7 @@ data class Config(
             .putBoolean("freeform_heads_up_pull_enabled", headsUp)
             .putBoolean("notification", notification)
             .putBoolean("ongoingNotifications", ongoingNotifications)
+            .putBoolean("separateNotification", separateNotification)
             .putBoolean("openShare", openShare)
             .putBoolean("openLogin", openLogin)
             .putBoolean("sidebar", sidebar)
@@ -116,6 +118,7 @@ data class Config(
                 p.getBoolean("flymeLandscapeNotification", true),
                 p.getBoolean("flymeMultiRing", false),
                 p.getBoolean("flymeRightWindow", true),
+                p.getBoolean("separateNotification", true),
             )
     }
 }

@@ -17,6 +17,7 @@ import android.view.WindowManager.LayoutParams
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.*
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.concurrent.FutureTask
 
 private fun <T> onMain(action: () -> T): T {
@@ -231,6 +232,11 @@ class Entry : XposedModule() {
                                         item.call("getTaskInfo") == null &&
                                             (item.call("getFlags") as Int) and
                                                 translucentActivity == translucentActivity
+                                    3 -> {
+                                        val revealed = item.call("getTaskInfo") as? RunningTaskInfo
+                                        windows.config.flyme && revealed?.mode == FREEFORM &&
+                                            windows.transforms[revealed.taskId]?.visible == true
+                                    }
                                     6 ->
                                         item.call("getStartAbsBounds") ==
                                             item.call("getEndAbsBounds") &&
@@ -247,9 +253,17 @@ class Entry : XposedModule() {
                     val shellThread = Handler(Looper.myLooper()!!)
                     val leash = closingPanel.call("getLeash") as SurfaceControl
                     val frame = windows.transforms[info.taskId]
+                    val revealed = mutableListOf<Int>()
                     for (item in changes) {
-                        if (item !== closingPanel && item!!.call("getMode") in listOf(2, 4))
+                        if (item === closingPanel) continue
+                        if (item!!.call("getMode") in listOf(2, 4)) {
                             start.setVisibility(item.call("getLeash") as SurfaceControl, false)
+                        } else if (windows.config.flyme) {
+                            val other = item.call("getTaskInfo") as? RunningTaskInfo ?: continue
+                            if (other.mode != FREEFORM) continue
+                            revealed += other.taskId
+                            windows.transforms[other.taskId]?.applyTo(start)
+                        }
                     }
                     // Shell owns removal after a result. Animate from the on-screen geometry,
                     // and never restore the full-size task in the finish transaction.
@@ -257,7 +271,11 @@ class Entry : XposedModule() {
                     end.setVisibility(leash, false)
                     start.apply()
                     fun done() {
-                        shellThread.post { finish.call("onTransitionFinished", null) }
+                        shellThread.post {
+                            // Shell can reset the exposed task to its unscaled bounds on finish.
+                            for (id in revealed) windows.transforms[id]?.applyTo(end)
+                            finish.call("onTransitionFinished", null)
+                        }
                     }
                     onMain {
                         val task = windows.tasks[info.taskId]
@@ -266,29 +284,28 @@ class Entry : XposedModule() {
                     }
                     return@intercept true
                 }
-                // A translucent SDK relay and its destination can be animated
-                // by Shell as a CLOSE even if the incoming page has NO_ANIMATION.
-                if (windows.relays.isNotEmpty() && changes.size == 2) {
+                // Shell can group an activity handoff as a CLOSE, leaving the
+                // incoming page transparent until the finish transaction.
+                if (changes.size == 2 && (windows.relays.isNotEmpty() || windows.transforms.isNotEmpty())) {
                     val outgoing = changes.firstOrNull { it!!.call("getMode") in listOf(2, 4) }
                     val incoming = changes.firstOrNull { it!!.call("getMode") in listOf(1, 3) }
-                    val relay =
-                        if (outgoing != null && incoming != null)
-                            windows.takeRelay(outgoing, incoming)
-                        else null
-                    if (relay != null) {
-                        val t = chain.getArg(2) as SurfaceControl.Transaction
-                        val page = incoming!!.call("getLeash") as SurfaceControl
-                        t.setVisibility(outgoing!!.call("getLeash") as SurfaceControl, false)
-                            .setVisibility(page, true)
-                            .setAlpha(page, 1f)
-                        relay.coverShare(t)
-                        t.apply()
-                        val finish = chain.getArg(4)!!
-                        Handler(Looper.myLooper()!!).post {
-                            finish.call("onTransitionFinished", null)
-                            windows.main.post { relay.revealShare() }
+                    if (outgoing != null && incoming != null) {
+                        val relay = if (windows.relays.isEmpty()) null else windows.takeRelay(outgoing, incoming)
+                        if (relay != null || isLinkHandoff(windows, outgoing, incoming)) {
+                            val t = chain.getArg(2) as SurfaceControl.Transaction
+                            val page = incoming.call("getLeash") as SurfaceControl
+                            t.setVisibility(outgoing.call("getLeash") as SurfaceControl, false)
+                                .setVisibility(page, true)
+                                .setAlpha(page, 1f)
+                            relay?.coverShare(t)
+                            t.apply()
+                            val finish = chain.getArg(4)!!
+                            Handler(Looper.myLooper()!!).post {
+                                finish.call("onTransitionFinished", null)
+                                if (relay != null) windows.main.post { relay.revealShare() }
+                            }
+                            return@intercept true
                         }
-                        return@intercept true
                     }
                 }
                 val change =
@@ -313,15 +330,18 @@ class Entry : XposedModule() {
                     } ?: return@intercept chain.proceed()
                 val info = change.call("getTaskInfo") as RunningTaskInfo
                 val share = info.baseIntent.shareRequest
+                val link = info.baseIntent.isAppLink && change.call("getMode") in listOf(1, 3)
                 if (
                     change.call("getMode") != 6 &&
                         !windows.iconLaunch(info) &&
                         info.baseIntent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION == 0 &&
+                        !link &&
                         !share
                 )
                     return@intercept chain.proceed()
                 val closing = mutableListOf<SurfaceControl>()
                 val relays = mutableListOf<SurfaceControl>()
+                val stationary = mutableListOf<Int>()
                 for (item in changes) {
                     if (item === change) continue
                     val other = item!!.call("getTaskInfo") as? RunningTaskInfo
@@ -331,7 +351,7 @@ class Entry : XposedModule() {
                     // A transparent proxy has no TaskInfo. Letting Shell animate the
                     // whole group gives the desktop animator a second writer on the panel.
                     if (
-                        info.baseIntent.temporaryWindow &&
+                        (link || info.baseIntent.temporaryWindow) &&
                             other == null &&
                             mode in listOf(1, 3) &&
                             flags and translucentActivity == translucentActivity &&
@@ -342,10 +362,15 @@ class Entry : XposedModule() {
                     }
                     if (
                         mode == 6 &&
-                            other?.mode == 1 &&
-                            item.call("getStartAbsBounds") == item.call("getEndAbsBounds")
-                    )
-                        continue
+                            item.call("getStartAbsBounds") == item.call("getEndAbsBounds") &&
+                            item.call("getStartRotation") == item.call("getEndRotation")
+                    ) {
+                        if (other?.mode == 1) continue
+                        if (link && other?.mode == FREEFORM && windows.transforms[other.taskId]?.visible == true) {
+                            stationary += other.taskId
+                            continue
+                        }
+                    }
                     // The chooser can also be a translucent activity inside
                     // the caller's task. Hide only its own leash in that case.
                     if (
@@ -368,6 +393,7 @@ class Entry : XposedModule() {
                     start.setVisibility(it, false)
                 }
                 fun compose(t: SurfaceControl.Transaction) {
+                    for (id in stationary) windows.transforms[id]?.applyTo(t)
                     val frame = windows.transforms[info.taskId]
                     if (frame == null) t.setAlpha(leash, 0f) else frame.applyTo(t)
                 }
@@ -453,6 +479,27 @@ class Entry : XposedModule() {
         Log.i(TAG, "SystemUI ready, restored=${saved?.size ?: 0}")
     }
 
+    private fun isLinkHandoff(windows: Windows, outgoing: Any, incoming: Any): Boolean {
+        val noAnimation = 1 shl 18 // TransitionInfo.FLAG_NO_ANIMATION
+        if ((incoming.call("getFlags") as Int) and noAnimation == 0) return false
+        val from = outgoing.call("getActivityComponent") as? android.content.ComponentName ?: return false
+        val to = incoming.call("getActivityComponent") as? android.content.ComponentName ?: return false
+        if (from.packageName == to.packageName) return false
+        if (Build.VERSION.SDK_INT >= 37) {
+            val id = incoming.call("getActivityTransitionInfo")!!.call("getTaskId") as Int
+            return outgoing.call("getActivityTransitionInfo")!!.call("getTaskId") == id &&
+                windows.transforms[id]?.visible == true
+        }
+        // Android 16 exposes the parent bounds instead of an activity's task id.
+        val bounds = incoming.call("getEndAbsBounds")
+        return onMain {
+            windows.tasks.values.any { task ->
+                task.visible && task.logical == bounds &&
+                    (task.info.topActivity == from || task.info.topActivity == to)
+            }
+        }
+    }
+
     private fun installBackAnimation(windows: Windows) {
         val animation = runCatching {
             loader.loadClass("com.android.wm.shell.back.CrossActivityBackAnimation")
@@ -526,7 +573,7 @@ class Entry : XposedModule() {
     private fun installServer() {
         val prefs = getRemotePreferences(GROUP)
         installSplitTasks(prefs)
-        installAppLinks(prefs)
+        installTemporaryWindows(prefs)
         installWindowBars(loader, prefs)
         installMiniLifecycle(loader, prefs)
         installFlymeCornerInput(loader, prefs)
@@ -675,7 +722,7 @@ class Entry : XposedModule() {
         }
     }
 
-    private fun installAppLinks(prefs: SharedPreferences) {
+    private fun installTemporaryWindows(prefs: SharedPreferences) {
         // A translucent share trampoline may show several progress dialogs while
         // resolving the destination. They have no panel content to dim yet.
         val displayPolicy = loader.loadClass("com.android.server.wm.DisplayPolicy")
@@ -698,31 +745,96 @@ class Entry : XposedModule() {
             result
         }
         val starter = loader.loadClass("com.android.server.wm.ActivityStarter")
-        // A result-bearing launch must retain resultTo. NEW_TASK would cancel it in
-        // ActivityStarter.setInitialState before the new activity has even opened.
-        val separate = ThreadLocal<Any>()
-        for (method in
-            starter.declaredMethods.filter {
-                it.name == "computeTargetTask" || it.name == "resolveReusableTask"
-            }) hook(method).intercept { chain ->
-            val target = separate.get()
-            if (target != null && chain.thisObject!!.field("mStartActivity") === target) null
-            else chain.proceed()
+        class Panel(val target: Any, val notification: Boolean)
+        val separate = ThreadLocal<Panel>()
+        fun launchPanel(panel: Panel, launch: () -> Any?): Any? {
+            val previous = separate.get()
+            separate.set(panel)
+            try {
+                return launch()
+            } finally {
+                if (previous == null) separate.remove() else separate.set(previous)
+            }
+        }
+        for (method in starter.declaredMethods) {
+            val deliver = method.name == "deliverToCurrentTopIfNeeded"
+            if (!deliver && method.name != "computeTargetTask" && method.name != "resolveReusableTask")
+                continue
+            hook(method).intercept { chain ->
+                val panel = separate.get() ?: return@intercept chain.proceed()
+                if (chain.thisObject!!.field("mStartActivity") !== panel.target)
+                    return@intercept chain.proceed()
+                // Even with a new task, singleTop can send the notification to the
+                // fullscreen instance. START_SUCCESS continues creating the new page.
+                if (!deliver) null else if (panel.notification) 0 else chain.proceed()
+            }
         }
         val taskClass = loader.loadClass("com.android.server.wm.Task")
+        // Some singleTask activities finish the previous instance from onCreate.
+        // Protect only that fullscreen instance until its notification window draws.
+        // All three callbacks and startActivityLocked run under the WM lock.
+        val starting = IdentityHashMap<Any, Any>()
+        val activity = loader.loadClass("com.android.server.wm.ActivityRecord")
+        for (method in activity.declaredMethods) when (method.name) {
+            "onFirstWindowDrawn", "onRemovedFromDisplay" -> hook(method).intercept { chain ->
+                starting.remove(chain.thisObject)
+                chain.proceed()
+            }
+            "finishIfPossible" -> if (method.parameterTypes.first() == Int::class.javaPrimitiveType)
+                hook(method).intercept { chain ->
+                    if (starting.containsValue(chain.thisObject) && chain.getArg(3) == "app-request" &&
+                        chain.getArg(0) == 0 && chain.getArg(1) == null)
+                        0 // FINISH_RESULT_CANCELLED
+                    else chain.proceed()
+                }
+        }
+        // The destination task is known here. Suppress only Shell's second
+        // animation, without changing the link's task selection or back stack.
+        hook(taskClass.declaredMethods.first { it.name == "startActivityLocked" }).intercept { chain ->
+            val target = chain.getArg(0)!!
+            val panel = separate.get()
+            if (panel?.notification == true && panel.target === target) {
+                val previous = chain.getArg(1)
+                if (previous?.call("getWindowingMode") == 1) {
+                    val old = previous.call("topRunningActivity")
+                    if (old?.field("launchMode") == ActivityInfo.LAUNCH_SINGLE_TASK &&
+                        old.field("mUserId") == target.field("mUserId") &&
+                        old.field("packageName") == target.field("packageName"))
+                        starting[target] = old
+                }
+            }
+            val source = chain.getArg(5) ?: return@intercept chain.proceed()
+            val intent = target.field("intent") as Intent
+            if (!intent.isAppLink || intent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION != 0 ||
+                source.field("packageName") == target.field("packageName") ||
+                chain.thisObject!!.call("getWindowingMode") != FREEFORM ||
+                !prefs.getBoolean("enabled", true)) return@intercept chain.proceed()
+            intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            try {
+                chain.proceed()
+            } finally {
+                intent.removeFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            }
+        }
         // Only alter the task identity of the isolated launch. ActivityStarter
         // has already decided to create a new task, so normal app cards stay intact.
         hook(taskClass.getDeclaredMethod("setIntent", Intent::class.java, ActivityInfo::class.java))
             .intercept { chain ->
                 val intent = chain.getArg(0) as? Intent ?: return@intercept chain.proceed()
-                val target = separate.get() ?: return@intercept chain.proceed()
+                val panel = separate.get() ?: return@intercept chain.proceed()
+                val target = panel.target
                 if (target.field("intent") !== intent) return@intercept chain.proceed()
                 // A child can already cover the transparent entry when Shell
                 // first sees the task. Record the entry's own window type here.
-                val relay = intent.shareRequest && target.call("fillsParent") == false
-                val identity = Intent(intent).setIdentifier(if (relay) SHARE_RELAY_ID else PANEL_ID)
+                val entry = chain.getArg(1) as ActivityInfo
+                val id = when {
+                    panel.notification && entry.embeddedDocument -> CONVERSATION_ID
+                    intent.shareRequest && target.call("fillsParent") == false -> SHARE_RELAY_ID
+                    else -> PANEL_ID
+                }
+                val identity = Intent(intent).setIdentifier(id)
                 val info =
-                    ActivityInfo(chain.getArg(1) as ActivityInfo).apply {
+                    ActivityInfo(entry).apply {
                         flags =
                             (flags or ActivityInfo.FLAG_AUTO_REMOVE_FROM_RECENTS) and
                                 ActivityInfo.FLAG_RELINQUISH_TASK_IDENTITY.inv()
@@ -733,6 +845,15 @@ class Entry : XposedModule() {
         hook(starter.declaredMethods.first { it.name == "startActivityInner" }).intercept { chain ->
             val target = chain.getArg(0)!!
             val intent = target.field("intent") as Intent
+            val launchOptions = chain.getArg(5) as? ActivityOptions
+            if (launchOptions?.call("getPendingIntentLaunchFlags") == NEW_NOTIFICATION_TASK &&
+                launchOptions.call("getLaunchWindowingMode") == FREEFORM &&
+                launchOptions.call("getSourceInfo")?.field("type") == NOTIFICATION_SOURCE &&
+                target.field("mLaunchCookie") != null
+            ) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                return@intercept launchPanel(Panel(target, notification = true)) { chain.proceed() }
+            }
             val origin = chain.getArg(1)
             if (origin != null && origin.field("packageName") == target.field("packageName")) {
                 if (origin.call("fillsParent") == false) {
@@ -792,7 +913,7 @@ class Entry : XposedModule() {
             )
                 return@intercept chain.proceed()
 
-            val options = chain.getArg(5) as? ActivityOptions ?: ActivityOptions.makeBasic()
+            val options = launchOptions ?: ActivityOptions.makeBasic()
             if (
                 options.call("getLaunchWindowingMode") != 0 ||
                     options.launchDisplayId > 0 ||
@@ -804,6 +925,7 @@ class Entry : XposedModule() {
             intent.addFlags(
                 Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
             )
+            // NEW_TASK would cancel resultTo for a result-bearing login or share.
             if (!needsResult)
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             val display = source.call("getDisplayContent")!!
@@ -825,13 +947,7 @@ class Entry : XposedModule() {
             options.call("setLaunchWindowingMode", FREEFORM)
             val args = chain.args.toTypedArray()
             args[5] = options
-            val previous = separate.get()
-            separate.set(target)
-            try {
-                chain.proceed(args)
-            } finally {
-                if (previous == null) separate.remove() else separate.set(previous)
-            }
+            launchPanel(Panel(target, notification = false)) { chain.proceed(args) }
         }
     }
 

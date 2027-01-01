@@ -43,10 +43,19 @@ internal fun FlymeTopBar(title: String, back: () -> Unit) {
 @Composable
 internal fun FlymeScenes(config: Config, edit: (Config) -> Unit, back: () -> Unit) {
     val muted = colorResource(R.color.fd_sys_color_on_surface_variant_default)
+    var choosingMode by remember { mutableStateOf(false) }
+    val mode = if (config.separateNotification) 1 else 0
+    if (choosingMode) FlymeChoiceDialog(
+        title = FOREGROUND_NOTIFICATION,
+        items = notificationModes,
+        selectedIndex = mode,
+        dismiss = { choosingMode = false },
+        onSelect = { edit(config.copy(separateNotification = it == 1)) },
+    )
     Column(Modifier.fillMaxSize().background(colorResource(R.color.fd_sys_color_surface_default)).systemBarsPadding()) {
         FlymeTopBar("轻量打开", back)
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Text("在下列场景中，需要跳转至其他应用时将使用小窗打开", color = muted, fontSize = 13.sp,
+            Text("选择使用小窗打开的场景", color = muted, fontSize = 13.sp,
                 modifier = Modifier.padding(bottom = 16.dp))
             val choices = listOf(
                 Triple("竖屏打开通知", R.drawable.lightweight_open_vertical_notification, config.flymePortraitNotification),
@@ -81,6 +90,21 @@ internal fun FlymeScenes(config: Config, edit: (Config) -> Unit, back: () -> Uni
                     }
                 }
             }
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                    .background(colorResource(R.color.fd_sys_color_surface_container_lowest_default))
+                    .clickable { choosingMode = true }.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(FOREGROUND_NOTIFICATION, fontSize = 17.sp, fontWeight = FontWeight.Medium,
+                        color = colorResource(R.color.fd_sys_color_on_surface_default))
+                    Text(config.notificationSummary, color = muted, fontSize = 14.sp)
+                }
+                Text(notificationModes[mode], color = muted, fontSize = 14.sp)
+                Image(painterResource(R.drawable.mz_preference_dropdown), null)
+            }
+            Spacer(Modifier.height(16.dp))
         }
     }
 }
@@ -213,7 +237,13 @@ internal fun FlymeMenuPage(menu: FlymeMenu?, config: Config, edit: (Config) -> U
 }
 
 @Composable
-internal fun FlymeThemeSelector(dismiss: () -> Unit, hyperOS: () -> Unit) {
+internal fun FlymeChoiceDialog(
+    title: String,
+    items: List<String>,
+    selectedIndex: Int,
+    dismiss: () -> Unit,
+    onSelect: (Int) -> Unit,
+) {
     val ink = colorResource(R.color.fd_sys_color_on_surface_default)
     val blue = colorResource(R.color.fd_sys_color_primary_blue)
     androidx.compose.ui.window.Dialog(
@@ -227,30 +257,31 @@ internal fun FlymeThemeSelector(dismiss: () -> Unit, hyperOS: () -> Unit) {
         }
         Column(Modifier.padding(18.dp).widthIn(max = 480.dp)
             .fillMaxWidth().background(colorResource(R.color.fd_sys_color_surface_container_lowest_default), RoundedCornerShape(16.dp))) {
-            Text("小窗主题", fontSize = 19.sp, fontWeight = FontWeight.Medium, color = ink, textAlign = TextAlign.Center,
+            Text(title, fontSize = 19.sp, fontWeight = FontWeight.Medium, color = ink, textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(top = 36.dp, bottom = 24.dp))
-            var selected by remember { mutableStateOf("Flyme") }
+            var selected by remember { mutableIntStateOf(selectedIndex) }
             LaunchedEffect(selected) {
-                if (selected == "HyperOS") {
+                if (selected != selectedIndex) {
                     kotlinx.coroutines.delay(200) // finish the single-choice check stroke
-                    hyperOS()
+                    dismiss()
+                    onSelect(selected)
                 }
             }
-            for (name in listOf("Flyme", "HyperOS")) {
+            items.forEachIndexed { index, name ->
                 AndroidView(
                     modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
                     factory = { ctx ->
                         val row = android.view.View.inflate(ctx, R.layout.mz_select_dialog_singlechoice, null)
                             as android.widget.CheckedTextView
                         row.text = name
-                        row.isChecked = selected == name
+                        row.isChecked = selected == index
                         row.jumpDrawablesToCurrentState()
                         row.setOnClickListener {
-                            if (name == "Flyme") dismiss() else selected = name
+                            if (index == selectedIndex) dismiss() else selected = index
                         }
                         row
                     },
-                    update = { it.isChecked = selected == name },
+                    update = { it.isChecked = selected == index },
                 )
             }
             Spacer(Modifier.height(12.dp))

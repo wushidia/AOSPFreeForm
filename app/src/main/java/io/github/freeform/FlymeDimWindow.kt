@@ -108,8 +108,22 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         update()
     }
 
+    private fun topWindow() = host.tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
+
+    // Move the existing shade with the first closing frame. Its brightness and
+    // input surface stay unchanged until the last normal window goes away.
+    fun onClosing(owner: FloatingTask, frame: SurfaceControl.Transaction) {
+        if (task !== owner) return
+        val next = topWindow() ?: return
+        task = next
+        detector = gestures(next)
+        anchor = next.leash
+        host.transforms[next.id]?.applyTo(frame)
+        frame.call("setRelativeLayer", layer, next.leash, -1)
+    }
+
     fun update() {
-        val top = host.tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
+        val top = topWindow()
         if (top == null && !active && appliedAlpha == 0f && anchor == null) return
         val dim = layer ?: attach() ?: return
         val previous = task

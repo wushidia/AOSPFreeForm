@@ -9,23 +9,25 @@ android {
         applicationId 'io.github.freeform'
         minSdk = 36
         targetSdk = 37
-        versionCode = 4
-        versionName = '1.1.2'
+        versionCode = 9
+        versionName = '1.1.3'
     }
-    def releasePassword = rootProject.file('.signing/password')
+    def signingFile = rootProject.file('.signing/release.properties')
     signingConfigs {
-        release {
-            if (releasePassword.isFile()) {
-                storeFile rootProject.file('.signing/release.jks')
-                storePassword releasePassword.text.trim()
-                keyAlias 'freeform'
+        if (signingFile.isFile()) {
+            def keys = new Properties()
+            signingFile.withInputStream { keys.load(it) }
+            release {
+                storeFile new File(signingFile.parentFile, keys.storeFile)
+                storePassword keys.storePassword
+                keyAlias keys.keyAlias
                 keyPassword storePassword
             }
         }
     }
     buildTypes {
         release {
-            if (releasePassword.isFile()) signingConfig signingConfigs.release
+            if (signingFile.isFile()) signingConfig signingConfigs.release
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
