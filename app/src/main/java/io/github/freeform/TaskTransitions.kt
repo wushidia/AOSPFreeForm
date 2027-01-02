@@ -11,6 +11,9 @@ import android.view.SurfaceControl.Transaction
 import io.github.libxposed.api.XposedModule
 import kotlin.math.roundToInt
 
+private const val PREPARE_BACK_NAVIGATION = 13
+private const val CLOSE_PREPARE_BACK_NAVIGATION = 14
+
 internal fun Any.sameBoundsAndRotation() =
     call("getStartAbsBounds") == call("getEndAbsBounds") &&
         call("getStartRotation") == call("getEndRotation")
@@ -50,6 +53,8 @@ internal class TransitionTargets {
 
     @Synchronized fun clear() = active.clear()
 
+    @Synchronized fun ownsPage(leash: SurfaceControl) = active.any { it.ownsPage(leash) }
+
     @Synchronized fun update(t: Transaction, frame: Transform, closing: Boolean): Boolean {
         if (active.isEmpty()) return false
         var full = false
@@ -70,13 +75,19 @@ internal class TransitionTarget(
 ) {
     private var root: SurfaceControl? = null
     private var offset: Point? = null
+    private var pages = emptyList<SurfaceControl>()
     private var closed = false
 
-    fun attach(surface: SurfaceControl, position: Point?, start: Transaction, frame: Transform) {
+    fun attach(surface: SurfaceControl, position: Point?, start: Transaction, frame: Transform, changes: List<*>) {
         root = surface
         offset = position
+        pages = changes.mapNotNull {
+            if (it!!.call("getActivityComponent") != null) it.call("getLeash") as SurfaceControl else null
+        }
         clip(start, frame)
     }
+
+    fun ownsPage(leash: SurfaceControl) = pages.any { it === leash }
 
     fun update(t: Transaction, frame: Transform, closing: Boolean) {
         if (closing && !frame.visible) {
@@ -138,6 +149,7 @@ private fun Windows.pageFrame(changes: List<*>): Transform? {
 // Shell owns both transactions. Only read the published task frames from this
 // thread. A merged child keeps its own finish transaction until the parent ends.
 internal fun XposedModule.installTaskTransitions(loader: ClassLoader, windows: Windows) {
+    installPageAnimations(loader, windows)
     // Shell prepares the start state after notifying observers. A merge can
     // consume it before setupAnimHierarchy, which also writes the position.
     val transitions = loader.loadClass("com.android.wm.shell.transition.Transitions")
@@ -182,6 +194,28 @@ internal fun XposedModule.installTaskTransitions(loader: ClassLoader, windows: W
     }
 }
 
+// DefaultAnimationAdapter clamps each page to the physical display bottom.
+// A portrait page can be taller than the whole landscape display. Keep Shell's
+// own animation clip and let the task and its transition root bound the page.
+private fun XposedModule.installPageAnimations(loader: ClassLoader, windows: Windows) {
+    val prefix = "com.android.wm.shell.transition."
+    val animator = runCatching { loader.loadClass(prefix + "DefaultSurfaceAnimator") }.getOrNull() ?: return
+    for (method in animator.declaredMethods) {
+        if (method.name != "buildWindowAnimation" && method.name != "buildSurfaceAnimation") continue
+        val types = method.parameterTypes
+        if (types.size != 10 || types[2] != SurfaceControl::class.java || types[8] != Rect::class.java ||
+            types[9].name != prefix + "TransitionAnimationHelper\$RoundedContentPerDisplay") continue
+        hook(method).intercept { chain ->
+            if (chain.getArg(9) == null || !windows.config.enabled ||
+                !windows.transitionTargets.ownsPage(chain.getArg(2) as SurfaceControl))
+                return@intercept chain.proceed()
+            val args = chain.args.toTypedArray()
+            args[9] = null
+            chain.proceed(args)
+        }
+    }
+}
+
 private fun Windows.restoreTaskStart(info: Any, start: Transaction) {
     if (info.call("getType") as Int !in 0..6) return
     val changes = info.call("getChanges") as List<*>
@@ -211,10 +245,13 @@ private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Tran
     val type = info.call("getType") as Int
     if (type == 1021 && transforms.isNotEmpty()) main.post { recents.warm() }
     val changes = info.call("getChanges") as List<*>
-    // WM can reassign root layers even for a page handoff or an empty TO_FRONT.
-    val managed = config.enabled && type in 0..6 &&
+    // A cancelled back gesture can merge an empty close-prepare into the
+    // preview. Keep its finish on the parent and leave cross-task back to Shell.
+    val back = type == PREPARE_BACK_NAVIGATION || type == CLOSE_PREPARE_BACK_NAVIGATION
+    val managed = config.enabled && (type in 0..6 || back && changes.none { it!!.call("getTaskInfo") != null }) &&
         (info.call("getRootCount") == 0 || info.call("findRootIndex", 0) != -1)
-    val pins = if (managed && config.flyme && transforms.isNotEmpty())
+    // WM can reassign root layers even for a page handoff or an empty TO_FRONT.
+    val pins = if (managed && !back && config.flyme && transforms.isNotEmpty())
         transforms.entries.mapNotNullTo(mutableSetOf()) { [id, frame] -> if (frame.flymePin) id else null }
     else null
     val participants = mutableListOf<TransitionTarget>()
@@ -244,7 +281,7 @@ private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Tran
             if (frame?.normalTask != null && frame.visible && frame.sc.isValid) {
                 rootOwner = frame
                 participants += TransitionTarget(frame.normalTask.taskId, frame.token, null)
-                start.setCrop(frame.sc, frame.crop)
+                if (back) frame.applyTo(start) else start.setCrop(frame.sc, frame.crop)
             }
         }
         val owner = rootOwner
@@ -254,7 +291,7 @@ private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Tran
             if (hasTask && surface.isValid && !pins.isNullOrEmpty()) start.setLayer(surface, owner.layer)
             if (owner.normalTask != null && surface.isValid && (!hasTask || changes.size > 1)) {
                 val offset = if (hasTask) root.call("getOffset") as Point else null
-                participants.singleOrNull()?.attach(surface, offset, start, owner)
+                participants.singleOrNull()?.attach(surface, offset, start, owner, changes)
             }
         }
     }

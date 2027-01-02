@@ -462,6 +462,18 @@ class Entry : XposedModule() {
             ?.apply { isAccessible = true } ?: return
         val radius = animation.declaredFields.firstOrNull { it.name == "cornerRadius" }
             ?.apply { isAccessible = true }
+        val letterboxed = animation.declaredFields.firstOrNull { it.name == "isLetterboxed" }
+            ?.apply { isAccessible = true }
+        // Shell reuses the animation for the next gesture, including fullscreen.
+        val originalRadii = IdentityHashMap<Any, Float>()
+        val finish = animation.declaredMethods.firstOrNull { it.name == "finishAnimation" && it.parameterCount == 0 }
+        if (finish != null && radius != null) {
+            hook(finish).intercept { chain ->
+                val owner = chain.thisObject!!
+                originalRadii.remove(owner)?.let { radius.setFloat(owner, it) }
+                chain.proceed()
+            }
+        }
         // Shell can inline the first apply into startBackAnimation.
         animation.declaredMethods.filter { it.name == "startBackAnimation" }.forEach { deoptimize(it) }
         var last = WeakReference<SurfaceControl>(null)
@@ -477,10 +489,18 @@ class Entry : XposedModule() {
                     val frame = backAnimationFrame(windows, info) ?: return@runCatching
                     val bounds = closing.field("windowConfiguration")!!.call("getBounds") as Rect
                     attachBackLayers(owner, layer, frame.sc, bounds)
-                    // Shell reapplies these to both moving pages on every frame.
-                    // Round the visible client, excluding Flyme's system bar area.
+                    // Shell reapplies this crop to both pages on every frame.
+                    // Use the task-local client even if the initial clip was
+                    // limited to the display. Preserve a real letterbox.
                     val crop = owner.field("cropRect") as Rect
-                    if (crop.intersect(frame.crop)) radius?.setFloat(owner, frame.localRadius)
+                    if (letterboxed?.getBoolean(owner) == false && bounds.width() == frame.crop.width() &&
+                        bounds.height() >= frame.crop.bottom) {
+                        crop.set(frame.crop)
+                    } else if (!crop.intersect(frame.crop)) return@runCatching
+                    if (finish != null && radius != null) {
+                        if (owner !in originalRadii) originalRadii[owner] = radius.getFloat(owner)
+                        radius.setFloat(owner, frame.localRadius)
+                    }
                 }.onFailure { Log.w(TAG, "Cannot attach back animation layers", it) }
             }
             chain.proceed()

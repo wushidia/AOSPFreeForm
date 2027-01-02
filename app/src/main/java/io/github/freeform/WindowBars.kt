@@ -8,6 +8,7 @@ import android.graphics.Rect
 import android.os.Handler
 import android.util.Log
 import android.view.DisplayCutout
+import android.view.Surface
 import android.view.WindowInsets.Type
 import android.view.WindowManager.LayoutParams
 import io.github.libxposed.api.XposedModule
@@ -55,6 +56,8 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         return systemBars.call("getStatusBarHeightForRotation", context, rotation) as Int
     }
 
+    installWindowRotation(loader, ::floating)
+
     // FlymeFloatWindowInfo keeps displayFrame local. WM can still move a
     // zero-origin request below the physical status bar during resolution.
     val taskClass = loader.loadClass("com.android.server.wm.Task")
@@ -78,6 +81,13 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
                 val app = win.call("getAppBounds") as Rect?
                 if (app != null && !app.isEmpty) app.offset(-bounds.left, -bounds.top)
                 bounds.offsetTo(0, 0)
+                // FlymeTaskExt sets the window rotation independently of display
+                // rotation. Resolve it locally so leaving freeform clears it.
+                if (task.field("mIsFocusable") == true && bounds.height() > bounds.width() &&
+                    area.width() > area.height() && task.call("isOrganized") == true) {
+                    val rotation = display.call("getRotation") as Int
+                    win.call("setRotation", if (rotation % 2 == 0) Surface.ROTATION_90 else Surface.ROTATION_0)
+                }
             }
             // Expand only the resolved portrait frame. The visible frame keeps
             // its local bar insets for both the client and the surface crop.
@@ -257,6 +267,29 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         if (floating(args[0]) != null) args[0] = top
         args[last] = false
         chain.proceed(args)
+    }
+}
+
+// Flyme's server treats Mini activities as multi-window even when clients
+// see fullscreen. Keep that distinction at the two fixed-rotation decisions.
+private fun XposedModule.installWindowRotation(loader: ClassLoader, floating: (Any?) -> Any?) {
+    val display = loader.loadClass("com.android.server.wm.DisplayContent")
+    val activity = loader.loadClass("com.android.server.wm.ActivityRecord")
+    for (method in display.declaredMethods) when (method.name) {
+        "rotationForActivityInDifferentOrientation" -> if (method.parameterTypes.singleOrNull() == activity) {
+            hook(method).intercept { chain ->
+                // BackNavigationController prepares the returning activity before
+                // Shell sees the gesture. A rotation leash here rotates it twice.
+                if (floating(chain.getArg(0))?.field("mIsFocusable") == true) -1 else chain.proceed()
+            }
+        }
+        "applyFixedRotationForNonTopVisibleActivityIfNeeded" -> if (method.parameterCount == 2 &&
+            method.parameterTypes[0] == activity) {
+            hook(method).intercept { chain ->
+                if (floating(chain.getArg(0))?.field("mIsFocusable") == true) null else chain.proceed()
+            }
+        }
+        "rotateInDifferentOrientationIfNeeded" -> deoptimize(method)
     }
 }
 
