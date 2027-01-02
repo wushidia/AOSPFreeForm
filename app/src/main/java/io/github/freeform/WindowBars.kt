@@ -1,9 +1,12 @@
 package io.github.freeform
 
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.Handler
+import android.util.Log
 import android.view.DisplayCutout
 import android.view.WindowInsets.Type
 import android.view.WindowManager.LayoutParams
@@ -12,6 +15,7 @@ import kotlin.math.roundToInt
 
 internal val localBarTypes = Type.statusBars() or Type.navigationBars() or Type.captionBar()
 private const val SUPPRESS_SCRIM = 1 // InsetsSource.FLAG_SUPPRESS_SCRIM
+private const val IME_DRAWS_IME_NAV_BAR = 1 // InputMethodNavButtonFlags
 
 private fun Any.isConversationWindow() =
     (call("getBaseIntent") as? Intent)?.identifier == CONVERSATION_ID
@@ -201,18 +205,7 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         if (adjusted !== out) out.call("set", adjusted)
         result
     }
-    // Switching editors can leave the keyboard open at exactly the same height.
-    val displayClass = loader.loadClass("com.android.server.wm.DisplayContent")
-    hook(displayClass.declaredMethods.first { it.name == "setImeInputTarget" }).intercept { chain ->
-        val old = chain.thisObject!!.call("getImeInputTarget")?.call("getWindowState")
-        val result = chain.proceed()
-        val next = chain.getArg(0)?.call("getWindowState")
-        if (old !== next && (floating(old) != null || floating(next) != null)) {
-            old?.call("notifyInsetsChanged")
-            next?.call("notifyInsetsChanged")
-        }
-        result
-    }
+    installImeNavigation(loader, ::floating)
     // A local visibility change need not move either physical system bar.
     hook(policy.declaredMethods.first { it.name == "onRequestedVisibleTypesChanged" }).intercept {
         chain ->
@@ -264,5 +257,101 @@ internal fun XposedModule.installWindowBars(loader: ClassLoader, prefs: SharedPr
         if (floating(args[0]) != null) args[0] = top
         args[last] = false
         chain.proceed(args)
+    }
+}
+
+private fun XposedModule.installImeNavigation(loader: ClassLoader, floating: (Any?) -> Any?) {
+    val displayClass = loader.loadClass("com.android.server.wm.DisplayContent")
+    val taskClass = loader.loadClass("com.android.server.wm.Task")
+    val prefix = "com.android.server.inputmethod."
+    val service = loader.loadClass(prefix + "InputMethodManagerService")
+    val localServices = loader.loadClass("com.android.server.LocalServices")
+    val internal = loader.loadClass(prefix + "InputMethodManagerInternal")
+    val lock = loader.loadClass(prefix + "ImfLock")
+    val services = Class.forName("android.os.ServiceManager")
+    val current = services.call("checkService", Context.WINDOW_SERVICE)
+    val windowManager by lazy { current ?: services.call("checkService", Context.WINDOW_SERVICE) }
+
+    fun Any.orientation() = (call("getConfiguration") as Configuration).orientation
+    fun Any.imeWindow() = call("getImeInputTarget")?.call("getWindowState")
+
+    // FlymeInputMethodControllerImpl uses display orientation. A portrait editor
+    // can stay portrait for the entire time its display is in landscape.
+    val flags = service.getDeclaredMethod(
+        "getInputMethodNavButtonFlagsLocked", loader.loadClass(prefix + "UserData"),
+    )
+    hook(flags).intercept { chain ->
+        val original = chain.proceed() as Int
+        if (original and IME_DRAWS_IME_NAV_BAR == 0) return@intercept original
+        // startInput can precede WM's setImeInputTarget. Use the editor IMMS
+        // is binding now, even when both windows belong to the same process.
+        val token = chain.getArg(0)!!.field("mImeBindingState")?.field("mFocusedWindow")
+            ?: return@intercept original
+        val wm = windowManager ?: return@intercept original
+        synchronized(wm.field("mGlobalLock")!!) {
+            val target = wm.call("getInputTargetFromWindowTokenLocked", token)?.call("getWindowState")
+            val task = floating(target) ?: return@intercept original
+            if (task.field("mIsFocusable") == true &&
+                task.call("getDisplayContent")?.orientation() == Configuration.ORIENTATION_LANDSCAPE
+            ) original and IME_DRAWS_IME_NAV_BAR.inv() else original
+        }
+    }
+    for (method in service.declaredMethods) when (method.name) {
+        "initializeImeLocked", "attachNewInputLocked", "sendOnNavButtonFlagsChangedLocked" ->
+            deoptimize(method)
+    }
+
+    // Like FlymeInputMethodQsManagerService, leave the WM lock before taking
+    // ImfLock. Recompute the flags for the current editor when the post runs.
+    fun refresh(display: Any) {
+        val manager = localServices.call("getService", internal)?.field("this$0") ?: return
+        val user = display.field("mWmService")!!.field("mCurrentUserId")
+        (manager.field("mHandler") as Handler).post {
+            runCatching {
+                synchronized(lock) {
+                    manager.call("sendOnNavButtonFlagsChangedLocked", manager.call("getUserData", user))
+                }
+            }.onFailure { Log.w(TAG, "Cannot refresh IME navigation", it) }
+        }
+    }
+
+    // Switching editors can leave the keyboard open at exactly the same height.
+    hook(displayClass.declaredMethods.first { it.name == "setImeInputTarget" }).intercept { chain ->
+        val display = chain.thisObject!!
+        val old = display.imeWindow()
+        val result = chain.proceed()
+        val next = display.imeWindow()
+        if (old !== next && (floating(old) != null || floating(next) != null)) {
+            old?.call("notifyInsetsChanged")
+            next?.call("notifyInsetsChanged")
+            if (display.orientation() == Configuration.ORIENTATION_LANDSCAPE) refresh(display)
+        }
+        result
+    }
+    hook(displayClass.getDeclaredMethod("onConfigurationChanged", Configuration::class.java))
+        .intercept { chain ->
+            val display = chain.thisObject!!
+            val old = display.orientation()
+            val result = chain.proceed()
+            if (old != display.orientation() && floating(display.imeWindow()) != null) refresh(display)
+            result
+        }
+    // Expanding or shrinking the same task need not change the input target.
+    hook(taskClass.getDeclaredMethod("onConfigurationChanged", Configuration::class.java))
+        .intercept { chain ->
+            val task = chain.thisObject!!
+            val old = task.call("inFreeformWindowingMode")
+            val result = chain.proceed()
+            if (old != task.call("inFreeformWindowingMode") && task.call("getDisplayId") == 0) {
+                val display = task.call("getDisplayContent")
+                if (display?.orientation() == Configuration.ORIENTATION_LANDSCAPE &&
+                    display.imeWindow()?.call("getTask") === task) refresh(display)
+            }
+            result
+        }
+    // Hot reload can join a running input session without another startInput.
+    if (current != null) synchronized(current.field("mGlobalLock")!!) {
+        val display = current.call("getDefaultDisplayContentLocked") ?: return
+        if (floating(display.imeWindow()) != null) refresh(display)
     }
 }
