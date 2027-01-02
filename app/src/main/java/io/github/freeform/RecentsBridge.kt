@@ -473,6 +473,10 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
         fade(task)
     }
 
+    fun vanished(id: Int) {
+        if (id == hotId && landing && !fading) clear()
+    }
+
     fun hold(source: Launch, start: () -> Unit) {
         if (source.origin == Origin.HOT || source.frame == null) {
             start()
