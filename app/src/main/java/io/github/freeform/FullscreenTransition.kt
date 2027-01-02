@@ -23,6 +23,7 @@ internal class FullscreenTransition(
     val target: Rect,
     insets: Insets,
     val move: FlymeMove?,
+    private val endRadius: Float = 0f,
 ) {
     // A portrait client can be taller than its landscape destination. Keep the
     // visible gesture frame intact while fitting its crop inside the new buffer.
@@ -59,7 +60,8 @@ internal class FullscreenTransition(
             sy = sx
             w = box.width() / sx
             h = box.height() / sy
-            radius = source.radius * (1 - size)
+            radius = mix(source.radius, endRadius, size)
+                .coerceIn(0f, minOf(box.width(), box.height()) / 2f)
         } else {
             sx = mix(source.sx * fit, 1f, size)
             sy = mix(source.sy * fit, 1f, size)
@@ -68,7 +70,8 @@ internal class FullscreenTransition(
             val x = mix(cx, to.centerX(), position)
             val y = mix(cy, to.centerY(), position)
             box.set(x - w * sx / 2, y - h * sy / 2, x + w * sx / 2, y + h * sy / 2)
-            radius = localRadius * (1 - position) * (sx + sy) / 2
+            radius = mix(localRadius * (sx + sy) / 2, endRadius, position)
+                .coerceIn(0f, minOf(box.width(), box.height()) / 2f)
         }
         val cropX = left * (1 - size)
         val cropY = top * (1 - size)
@@ -82,7 +85,7 @@ internal class FullscreenTransition(
                 (cropX + w).roundToInt(), (cropY + h).roundToInt(),
             ),
             radius = radius,
-            shadow = source.shadow * (1 - size),
+            shadow = source.shadow * (1 - size * 2f).coerceAtLeast(0f),
             alpha = mix(source.alpha, 1f, size),
         )
     }
@@ -203,6 +206,7 @@ private fun FloatingTask.startFullscreen(
     val layer = builder.build()
     val animation = FullscreenTransition(
         source.copy(sc = layer, layer = Int.MAX_VALUE), offset, target, insets, move,
+        endRadius = host.displayRadius,
     )
     val crop = Rect(0, 0, target.width(), target.height())
     fun reset(t: Transaction, x: Int, y: Int) {

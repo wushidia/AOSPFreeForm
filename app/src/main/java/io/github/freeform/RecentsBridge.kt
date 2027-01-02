@@ -451,7 +451,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
             if (release != null) {
                 val move = FlymeMove.MOVE_PIN
                 move.bounds(curtain.box, release, dest, s, move.scale(s), end)
-                curtain.radius = minOf(curtain.box.width(), curtain.box.height()) / 16f
+                curtain.radius = host.flymeCornerRadius(curtain.box)
                 curtain.invalidate()
                 return@play
             }
@@ -461,7 +461,7 @@ class RecentsBridge(private val host: Windows) : RecentsChannel(host.app) {
                 curtain.box.set(dest)
             }
             curtain.targets = targets * (1 - sine(s / .13f))
-            curtain.radius = mix(radius, host.dp(12).toFloat(), p)
+            curtain.radius = mix(radius, host.windowRadius(dest.width(), small = true), p)
             curtain.border = mix(border, .65f, p)
             curtain.invalidate()
         }

@@ -619,6 +619,34 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
         )
+    val displayRadius: Float
+        get() {
+            val insets = metrics.windowInsets
+            return maxOf(
+                insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+                insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
+            ).toFloat()
+        }
+
+    // Match floating/mini window corners proportionally to the physical screen corners
+    // when the display is rounded; fall back to upstream dp(12)/dp(18) on square screens.
+    fun windowRadius(width: Float, small: Boolean = false): Float {
+        val base = dp(if (small) 12 else 18).toFloat()
+        val display = displayRadius
+        if (display <= 0f) return base
+        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
+        return (display * (width / short)).coerceIn(base, display)
+    }
+
+    fun flymeCornerRadius(frame: RectF): Float {
+        val fallback = min(frame.width(), frame.height()) / 16f
+        val display = displayRadius
+        if (display <= 0f) return fallback
+        val short = min(screen.width(), screen.height()).toFloat().coerceAtLeast(1f)
+        return (display * (min(frame.width(), frame.height()) / short)).coerceIn(fallback, display)
+    }
     val flymeNavigationInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
 
