@@ -26,14 +26,13 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         waitingForTask = false
         fadeTo(0f)
     }
-    private var pickerDim = 0f
     private var wheelDim = 0f
     private var wheelSurface: SurfaceControl? = null
     private var appliedAlpha = 0f
 
     // Flyme's launcher requests the same windowModeDim as Mini. Preserve the
     // wheel's lighter standalone shade without compositing a second black layer.
-    private val alpha get() = maxOf(taskDim, pickerDim, wheelDim)
+    private val alpha get() = maxOf(taskDim, wheelDim)
     val active get() = task != null || alpha > 0f
 
     private fun gestures(owner: FloatingTask) =
@@ -75,7 +74,7 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         }
         transaction.use {
             it.call("setColor", dim, floatArrayOf(0f, 0f, 0f))
-            if (frame != null) frame.merge(it) else it.apply()
+            frame?.merge(it) ?: it.apply()
         }
         layer = dim
         return dim
@@ -97,16 +96,10 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         input = surface
     }
 
-    fun picker(fraction: Float) {
-        val before = alpha
-        pickerDim = fraction * NORMAL_DIM
-        if (before != alpha) update()
-    }
-
     fun wheel(view: View?) {
         // The wheel is a separate window. A negative layer inside Controls alone
         // cannot order the dim against a newly attached wheel.
-        val surface = view?.let {
+        val surface = view?.let { it ->
             wheelSurface?.takeIf { it.isValid }
                 ?: (it.call("getViewRootImpl")?.call("getSurfaceControl") as? SurfaceControl)
                     ?.takeIf { it.isValid }
@@ -188,7 +181,7 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         val next = normal ?: pin?.leash ?: wheelSurface?.takeIf { it.isValid }
         val resize = bounds != host.screen
         // Prepare the hidden input surface while the launcher is up.
-        val needsInput = input == null && (top != null || wheelSurface != null || pickerDim > 0f)
+        val needsInput = input == null && (top != null || wheelSurface != null)
         if (top === previous && anchor === next && !resize && !needsInput) {
             applyAlpha(dim, frame)
             return
@@ -250,7 +243,6 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         anchor = null
         bounds.setEmpty()
         taskDim = 0f
-        pickerDim = 0f
         wheelDim = 0f
         wheelSurface = null
         appliedAlpha = 0f

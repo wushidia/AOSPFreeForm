@@ -1,194 +1,255 @@
 package io.github.freeform
 
+import android.app.Activity
+import android.app.BroadcastOptions
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
 import android.view.*
 import android.widget.*
+import kotlinx.coroutines.*
 
+internal const val FLYME_PICKER_ACTION = "$PACKAGE.FLYME_PICKER"
 
-/** Corner launcher panel, based on the captured Flyme More applications panel. */
-class FlymeAppPicker(private val host: Windows) {
-    private var root: View? = null
-    private var dismissing = false
-    private var loadId = 0
-    private var blurLayer: android.graphics.drawable.Drawable? = null
+// SlideLaunchAppSettings runs inside a Mini task. Shell owns the window bounds,
+// corner radius, input outside the client and the complete open/close animation.
+class FlymeAppPicker : Activity() {
+    private val app get() = application as FreeformApp
+    private val ui = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var available: Map<String, PickerApp>
+    private val muted by lazy { getColor(R.color.fd_sys_color_on_surface_variant_default) }
+    private val blue by lazy { getColor(R.color.fd_sys_color_primary_blue) }
+    private var selected = emptyList<String>()
     private var editing = false
     private var functions = false
     private var recentCleared = false
-    private var rebuild: (() -> Unit)? = null
-    private val motion = Motion()
-    private val releasePanel = Runnable { hide() }
-    private var updateBadges: (() -> Unit)? = null
 
-    fun show(wheelRight: Boolean) {
-        hide()
-        editing = false
-        functions = false
-        val request = loadId
-        host.catalog.load { apps ->
-            if (request == loadId) showPanel(host.catalog, apps, wheelRight)
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        selected = (state?.getStringArray("apps") ?: intent.getStringArrayExtra("apps")).orEmpty().toList()
+        editing = state?.getBoolean("editing") == true
+        functions = state?.getBoolean("functions") == true
+        recentCleared = state?.getBoolean("recentCleared") == true
+        showPanel()
+    }
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        state.putStringArray("apps", selected.toTypedArray())
+        state.putBoolean("editing", editing)
+        state.putBoolean("functions", functions)
+        state.putBoolean("recentCleared", recentCleared)
+    }
+
+    override fun onDestroy() {
+        ui.cancel()
+        super.onDestroy()
+    }
+
+    private fun send(event: String, extras: Intent.() -> Unit = {}) {
+        val message = Intent(FLYME_PICKER_ACTION).apply {
+            setPackage(SYSTEM_UI)
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REGISTERED_ONLY)
+            putExtra("task", taskId)
+            putExtra("event", event)
+            extras()
+        }
+        sendBroadcast(message, "android.permission.STATUS_BAR_SERVICE",
+            BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle())
+    }
+
+    private fun save(packages: List<String>) {
+        selected = packages
+        send("save") { putExtra("apps", packages.toTypedArray()) }
+    }
+
+    private fun openItem(key: String, cell: View) {
+        val location = IntArray(2)
+        cell.getLocationInWindow(location)
+        val x = location[0].toFloat()
+        val y = location[1].toFloat()
+        send("launch") {
+            putExtra("key", key)
+            putExtra("bounds", RectF(x, y, x + cell.width, y + cell.height))
         }
     }
 
-    private fun showPanel(catalog: LauncherCatalog, apps: List<LauncherCatalog.App>, wheelRight: Boolean) {
-        val ctx = host.app
-        val resources = ctx.packageManager.getResourcesForApplication(PACKAGE)
-        val available = apps.associateBy { it.pkg }
-        val night = ctx.resources.configuration.isNightModeActive
-        val foreground = resources.getColor(R.color.fd_sys_color_on_surface_default, null)
-        val muted = resources.getColor(R.color.fd_sys_color_on_surface_variant_default, null)
-        val blue = resources.getColor(R.color.fd_sys_color_primary_blue, null)
-        val g = host.flymeGeometry(false, size = FLYME_DEFAULT_SIZE, onRight = wheelRight)
-        val scale = g.scale
-        fun dp(n: Int) = (n * host.density * scale + .5f).toInt()
-        fun label(value: String, size: Float, color: Int = foreground) = TextView(ctx).apply {
+    private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
+
+    private fun label(value: String, size: Float, color: Int = getColor(R.color.fd_sys_color_on_surface_default)) =
+        TextView(this).apply {
             text = value
-            textSize = size * scale
+            textSize = size
             setTextColor(color)
             gravity = Gravity.CENTER_VERTICAL
             includeFontPadding = false
         }
-        val geometry = g.visible
-        val panel = object : LinearLayout(ctx) {
-            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-                if (dismissing) return true
-                if (event.actionMasked == MotionEvent.ACTION_DOWN &&
-                    (event.x < 0 || event.y < 0 || event.x >= width || event.y >= height)) {
-                    dismiss(this)
-                    return true
-                }
-                return super.dispatchTouchEvent(event)
-            }
-        }.apply {
+
+    private fun showPanel() {
+        val ctx = this
+        val panel = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(10), dp(8))
-            background = GradientDrawable().apply {
-                setColor(resources.getColor(R.color.fd_sys_color_surface_bright_default, null))
-                cornerRadius = dp(20).toFloat()
+            setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars())
+                view.setPadding(dp(16), bars.top + dp(14), dp(10), bars.bottom + dp(8))
+                insets
             }
-            clipToOutline = true
         }
-        root = panel
         val header = LinearLayout(ctx).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(label("更多应用", 20f).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD },
+        header.addView(label(getString(R.string.flyme_more_apps), 20f).apply { typeface = android.graphics.Typeface.DEFAULT_BOLD },
             LinearLayout.LayoutParams(0, dp(42), 1f))
-        val manage = label("管理", 16f, blue).apply { setPadding(dp(12), 0, dp(8), 0) }
+        val manage = label(if (editing) "完成" else "管理", 16f, blue).apply { setPadding(dp(12), 0, dp(8), 0) }
         header.addView(manage, LinearLayout.LayoutParams(-2, dp(42)))
         panel.addView(header)
-        val body = LinearLayout(ctx)
-        val scroll = ScrollView(ctx).apply { isVerticalScrollBarEnabled = false }
-        val content = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(content)
+        setContentView(panel)
+        // AppLauncherBar prepares the catalog before the gesture. Only a cold
+        // catalog (or an unusually large one) needs a local package query.
+        val snapshot = intent.getBundleExtra("catalog")
+        if (snapshot != null) showApps(panel, manage, snapshot.pickerApps())
+        else app.pickerCatalog().load {
+            if (!isFinishing && !isDestroyed) showApps(panel, manage, app.pickerCatalog().pickerEntries)
+        }
+    }
+
+    private inner class Cell : LinearLayout(this@FlymeAppPicker) {
+        private val icon = ImageView(context)
+        private val badge = ImageView(context)
+        private val title = label("", 11f).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        private var request: Job? = null
+        private var key: String? = null
+
+        init {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+            val box = FrameLayout(context)
+            box.addView(icon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+            box.addView(badge, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.END))
+            addView(box, dp(66), dp(60))
+            addView(title, LayoutParams(-1, dp(27)))
+            setOnClickListener {
+                val pkg = key ?: return@setOnClickListener
+                if (editing) {
+                    val draft = selected.toMutableList()
+                    if (!draft.remove(pkg)) draft.add(pkg)
+                    save(draft)
+                    rebuild()
+                } else openItem(pkg, this)
+            }
+        }
+
+        fun bind(pkg: String?) {
+            visibility = if (pkg == null) INVISIBLE else VISIBLE
+            badge.visibility = if (editing) VISIBLE else GONE
+            if (editing) badge.setImageResource(if (pkg in selected) R.drawable.app_launcher_item_remove_icon
+                else R.drawable.app_launcher_item_add_icon)
+            if (key == pkg) return
+            request?.cancel()
+            key = pkg
+            if (pkg == null) return
+            val action = flymeActions[pkg]
+            val item = available.getValue(action?.pkg ?: pkg)
+            title.text = action?.title ?: item.label
+            contentDescription = title.text
+            if (action != null) icon.setImageResource(action.icon)
+            else {
+                icon.setImageDrawable(null)
+                request = ui.launch { icon.setImageBitmap(app.pickerIcons.load(item.component)) }
+            }
+        }
+    }
+
+    private sealed interface Row {
+        class Heading(val title: String) : Row
+        class Cells(val keys: List<String>) : Row
+        class Fixed(val view: View) : Row
+    }
+    private lateinit var rebuild: () -> Unit
+
+    private fun heading(text: String, clear: Boolean = false) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(12), 0, dp(6))
+        addView(label(text, 13f, muted), LinearLayout.LayoutParams(0, dp(28), 1f))
+        if (text == "已添加" && editing) addView(label("长按拖动图标以排序", 12f, muted), -2, dp(28))
+        if (clear) addView(label("清除", 13f, Color.RED).apply {
+            setOnClickListener { recentCleared = true; rebuild() }
+        }, dp(38), dp(28))
+    }
+
+    private fun showApps(panel: LinearLayout, manage: TextView, apps: List<PickerApp>) {
+        available = apps.associateBy { it.pkg }
+        val actions = flymeActions.filterValues { it.pkg in available }
+        val recentPackages = intent.getStringArrayExtra("recent").orEmpty()
+        val night = resources.configuration.isNightModeActive
+        val foreground = getColor(R.color.fd_sys_color_on_surface_default)
+        val body = LinearLayout(this)
+        val scroll = ListView(this).apply {
+            isVerticalScrollBarEnabled = false
+            divider = null
+            setSelector(android.R.color.transparent)
+        }
         body.addView(scroll, LinearLayout.LayoutParams(0, -1, 1f))
-        val index = FlymeAlphabetIndex(ctx, muted, blue, scale)
+        val index = FlymeAlphabetIndex(this, muted, blue)
         body.addView(index, LinearLayout.LayoutParams(dp(17), -1))
         panel.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
-        val headings = mutableMapOf<String, View>()
-        val badges = mutableListOf<View>()
-        updateBadges = {
-            badges.forEach { it.visibility = if (editing) View.VISIBLE else View.GONE }
-        }
-        fun launch(pkg: String, cell: View) {
-            val location = IntArray(2)
-            cell.getLocationOnScreen(location)
-            val source = RectF(location[0].toFloat(), location[1].toFloat(),
-                (location[0] + cell.width).toFloat(), (location[1] + cell.height).toFloat())
-            // Keep the outgoing panel over the first task frames. Releasing
-            // it immediately exposes the desktop while Shell creates the leash.
-            val params = panel.layoutParams as WindowManager.LayoutParams
-            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-            host.wm.updateViewLayout(panel, params)
-            host.launchFlymeItem(pkg, source, wheelRight)
-            if (root === panel) dismiss(panel, launching = true)
-        }
-        fun save(packages: List<String>) {
-            host.saveDock(host.config.copy(flymeApps = packages))
-        }
-        val actions = flymeActions.filterValues { it.pkg in available }
-        fun section(title: String, packages: List<String>, clear: Boolean = false) {
-            val row = LinearLayout(ctx).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(12), 0, dp(6))
-            }
-            row.addView(label(title, 13f, muted), LinearLayout.LayoutParams(0, dp(28), 1f))
-            if (title == "已添加") {
-                val hint = label("长按拖动图标以排序", 12f, muted)
-                hint.visibility = if (editing) View.VISIBLE else View.GONE
-                badges += hint
-                row.addView(hint)
-            }
-            if (clear) row.addView(label("清除", 13f, Color.RED).apply {
-                setOnClickListener { recentCleared = true; rebuild?.invoke() }
-            }, LinearLayout.LayoutParams(dp(38), dp(28)))
-            content.addView(row)
-            headings[title] = row
-            fun makeCell(pkg: String): View {
-                val action = actions[pkg]
-                val item = available.getValue(action?.pkg ?: pkg)
-                val titleText = action?.title ?: item.label
-                val cell = LinearLayout(ctx).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    setPadding(dp(2), dp(8), dp(2), dp(8))
-                    contentDescription = titleText
+        val headings = mutableMapOf<String, Int>()
+        val rows = mutableListOf<Row>()
+        // Like AppSettingsListAdapter, bind only the visible four-column rows.
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = rows.size
+            override fun getItem(position: Int) = rows[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getItemViewType(position: Int) =
+                if (rows[position] is Row.Cells) 0 else IGNORE_ITEM_VIEW_TYPE
+            override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
+                val keys = when (val row = rows[position]) {
+                    is Row.Fixed -> return row.view
+                    is Row.Heading -> return heading(row.title, row.title == "最近")
+                    is Row.Cells -> row.keys
                 }
-                val iconBox = FrameLayout(ctx)
-                val icon = ImageView(ctx)
-                iconBox.addView(icon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
-                if (action != null) icon.setImageDrawable(resources.getDrawable(action.icon, null))
-                else catalog.icon(item) { bitmap -> if (root === panel) icon.setImageBitmap(bitmap) }
-                val badge = ImageView(ctx).apply {
-                    visibility = if (editing) View.VISIBLE else View.GONE
-                    val id = if (pkg in host.config.flymeApps) R.drawable.app_launcher_item_remove_icon else R.drawable.app_launcher_item_add_icon
-                    setImageDrawable(resources.getDrawable(id, null))
+                val cells = recycled as? LinearLayout ?: LinearLayout(parent.context).apply {
+                    repeat(4) { addView(Cell(), LinearLayout.LayoutParams(0, dp(108), 1f)) }
                 }
-                badges += badge
-                iconBox.addView(badge, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP or Gravity.RIGHT))
-                cell.addView(iconBox, dp(66), dp(60))
-                cell.addView(label(titleText, 11f).apply {
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(-1, dp(27)))
-                cell.setOnClickListener {
-                    if (editing) {
-                        val draft = host.config.flymeApps.toMutableList()
-                        if (!draft.remove(pkg)) draft.add(pkg)
-                        save(draft)
-                        rebuild?.invoke()
-                    } else launch(pkg, cell)
-                }
-                return cell
+                repeat(4) { (cells.getChildAt(it) as Cell).bind(keys.getOrNull(it)) }
+                return cells
             }
-            if (title == "已添加") {
-                val grid = FlymeSortGrid(ctx, dp(108), { editing }) { from, to ->
-                    val draft = host.config.flymeApps.toMutableList()
+        }
+        scroll.adapter = adapter
+        fun section(title: String, packages: List<String>) {
+            headings[title] = rows.size
+            rows += Row.Heading(title)
+            for (batch in packages.chunked(4)) rows += Row.Cells(batch)
+        }
+        rebuild = {
+            headings.clear()
+            rows.clear()
+            val added = selected.filter { it in available || it in actions }
+            // Only sorting needs a single grid spanning all selected rows.
+            if (editing) {
+                rows += Row.Heading("已添加")
+                val grid = FlymeSortGrid(this, dp(108), { editing }) { from, to ->
+                    val draft = selected.toMutableList()
                     val target = draft.indexOf(to)
                     draft.remove(from)
                     draft.add(target, from)
                     save(draft)
                 }
-                for (pkg in packages) grid.addCell(pkg, makeCell(pkg))
-                content.addView(grid, -1, -2)
+                for (pkg in added) grid.addCell(pkg, Cell().apply { bind(pkg) })
+                if (added.isNotEmpty()) rows += Row.Fixed(grid)
             } else {
-                for (batch in packages.chunked(4)) {
-                    val cells = LinearLayout(ctx)
-                    for (pkg in batch) cells.addView(makeCell(pkg), LinearLayout.LayoutParams(0, dp(108), 1f))
-                    repeat(4 - batch.size) { cells.addView(View(ctx), LinearLayout.LayoutParams(0, dp(108), 1f)) }
-                    content.addView(cells)
-                }
+                section("已添加", added)
             }
-        }
-        rebuild = {
-            content.removeAllViews()
-            headings.clear()
-            badges.clear()
-            section("已添加", host.config.flymeApps.filter { it in available || it in actions })
-            content.addView(View(ctx).apply { setBackgroundColor(if (night) 0xff404043.toInt() else 0xfff5f5f5.toInt()) },
-                LinearLayout.LayoutParams(-1, dp(1)))
-            val tabs = LinearLayout(ctx).apply { gravity = Gravity.CENTER; setPadding(dp(22), dp(26), dp(22), dp(8)) }
+            rows += Row.Fixed(View(this).apply {
+                minimumHeight = dp(1)
+                setBackgroundColor(if (night) 0xff404043.toInt() else 0xfff5f5f5.toInt())
+            })
+            val tabs = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(dp(22), dp(26), dp(22), dp(8)) }
             listOf("应用", "功能").forEachIndexed { tabIndex, title ->
                 tabs.addView(label(title, 14f, if (functions == (tabIndex == 1)) Color.WHITE else foreground).apply {
                     gravity = Gravity.CENTER
@@ -196,126 +257,32 @@ class FlymeAppPicker(private val host: Windows) {
                         setColor(if (functions == (tabIndex == 1)) blue else if (night) 0xff39393c.toInt() else 0xfff4f5f5.toInt())
                         cornerRadius = dp(20).toFloat()
                     }
-                    setOnClickListener { functions = tabIndex == 1; rebuild?.invoke() }
+                    setOnClickListener { functions = tabIndex == 1; rebuild() }
                 }, LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginStart = dp(4); marginEnd = dp(4) })
             }
-            content.addView(tabs)
+            rows += Row.Fixed(tabs)
             if (functions) {
-                val remaining = actions.keys.filterNot { it in host.config.flymeApps }
-                section("推荐", remaining)
-                if (actions.isEmpty()) content.addView(label("未安装微信或支付宝", 13f, muted).apply { gravity = Gravity.CENTER }, -1, dp(72))
+                section("推荐", actions.keys.filterNot { it in selected })
+                if (actions.isEmpty()) rows += Row.Heading("未安装微信或支付宝")
+            } else {
+                val recent = recentPackages.filter { it in available && it !in selected }.take(4)
+                if (!recentCleared && recent.isNotEmpty()) section("最近", recent)
+                val groups = apps.filterNot { it.pkg in selected }.groupBy { it.initial }
+                groups.forEach { [letter, entries] -> section(letter, entries.map { it.pkg }) }
             }
-            val recent = if (recentCleared) emptyList() else host.recentTasks().mapNotNull { it.baseActivity?.packageName }
-                .distinct().filter { it in available && it !in host.config.flymeApps }.take(4)
-            if (!functions && recent.isNotEmpty()) section("最近", recent, true)
-            val groups = apps.filterNot { it.pkg in host.config.flymeApps }.groupBy { it.initial }.toSortedMap(compareBy { flymeAlphabet.indexOf(it) })
-            if (!functions) groups.forEach { (letter, entries) -> section(letter, entries.map { it.pkg }) }
             index.visibility = if (functions) View.INVISIBLE else View.VISIBLE
+            adapter.notifyDataSetChanged()
         }
         index.jump = { letter ->
-            host.flymeTick()
-            val heading = headings[if (letter == "★") "已添加" else letter]
-            heading?.let { scroll.scrollTo(0, it.top) }
+            send("tick")
+            val position = if (letter == "★") 0 else headings[letter]
+            if (position != null) scroll.setSelectionFromTop(position, 0)
         }
         manage.setOnClickListener {
             editing = !editing
             manage.text = if (editing) "完成" else "管理"
-            updateBadges?.invoke()
+            rebuild()
         }
-        rebuild?.invoke()
-        val lp = host.layout("FlymeApps", geometry.width().toInt(), geometry.height().toInt(),
-            geometry.left.toInt(), geometry.top.toInt())
-        // The shared dim sits below Mini. Keep outside touches on the picker
-        // itself until it finishes fading, including taps over a live task.
-        lp.flags = lp.flags and (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL).inv()
-        panel.isFocusableInTouchMode = true
-        panel.setOnKeyListener { _, key, event ->
-            if (key == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) { dismiss(panel); true } else false
-        }
-        // Share the scrim with the next task and get the controls window
-        // measured before launch, outside the first animation frame.
-        host.decor.pickerDim(1f)
-        host.wm.addView(panel, lp)
-        panel.requestFocus()
-        panel.post {
-            if (root === panel && host.wm.isCrossWindowBlurEnabled) {
-                val blur = panel.call("getViewRootImpl")!!.call("createBackgroundBlurDrawable") as android.graphics.drawable.Drawable
-                blur.call("setBlurRadius", dp(42))
-                blur.call("setCornerRadius", dp(20).toFloat())
-                blur.call("setColor", if (night) 0xe629292c.toInt() else 0xeeffffff.toInt())
-                blurLayer = blur
-                panel.background = blur
-            }
-        }
-        panel.alpha = 0f
-        panel.scaleX = .92f
-        panel.scaleY = .92f
-        val curve = android.view.animation.PathInterpolator(.2f, 0f, .2f, 1f)
-        panel.requestedFrameRate = FLYME_ANIMATION_RATE
-        motion.play(250, { panel.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT }) { seconds, end ->
-            val p = if (end) 1f else curve.getInterpolation((seconds / .25f).coerceIn(0f, 1f))
-            panel.alpha = p
-            panel.scaleX = .92f + .08f * p
-            panel.scaleY = .92f + .08f * p
-        }
-    }
-
-    private fun dismiss(panel: View, launching: Boolean = false) {
-        if (dismissing || root !== panel) return
-        dismissing = true
-        // The blur region otherwise keeps SurfaceFlinger recomputing the new
-        // task's background even after the picker surface is fully transparent.
-        blurLayer?.call("setBlurRadius", 0)
-        val fade = android.view.animation.AccelerateDecelerateInterpolator()
-        // Composite the existing picker buffer. Relayout and redrawing the entire
-        // grid alongside the new task can exceed a 120 Hz frame budget.
-        val surface = runCatching {
-            panel.call("getViewRootImpl")?.call("getSurfaceControl") as? SurfaceControl
-        }.getOrNull()
-        val startAlpha = panel.alpha
-        val startScale = panel.scaleX
-        panel.requestedFrameRate = FLYME_ANIMATION_RATE
-        motion.play(200, {
-            // Removing a large grid can stall the render thread. A launching
-            // panel is already transparent, non-touchable and unfocused.
-            if (launching) host.main.postDelayed(releasePanel, FlymeMove.OPEN.millis)
-            else hide()
-        }) { seconds, end ->
-            val progress = fade.getInterpolation(seconds / .2f)
-            val alpha = 1f - progress
-            val scale = mix(1f, .92f, progress)
-            host.decor.pickerDim(alpha)
-            if (surface != null && surface.isValid) {
-                SurfaceControl.Transaction().use { t ->
-                    if (end) t.setVisibility(surface, false)
-                    t.setAlpha(surface, alpha)
-                    t.setScale(surface, scale, scale)
-                    t.setPosition(surface, panel.width * (1 - scale) / 2, panel.height * (1 - scale) / 2)
-                    t.matchAnimationFrame()
-                    t.apply()
-                }
-            } else {
-                panel.alpha = startAlpha * alpha
-                panel.scaleX = startScale * scale
-                panel.scaleY = panel.scaleX
-            }
-        }
-    }
-
-    fun hide() {
-        // A pending catalog callback must not recreate Controls after a hot reload.
-        loadId++
-        val panel = root ?: return
-        root = null
-        dismissing = false
-        blurLayer = null
-        host.main.removeCallbacks(releasePanel)
-        motion.stop()
-        updateBadges = null
-        rebuild = null
-        host.wm.removeViewImmediate(panel)
-        host.decor.pickerDim(0f)
-        host.decor.detachIfIdle()
+        rebuild()
     }
 }

@@ -5,6 +5,8 @@ import android.view.*
 import android.view.WindowManager.LayoutParams
 import java.lang.reflect.Proxy
 import kotlin.math.*
+import androidx.core.graphics.withSave
+import androidx.core.graphics.withClip
 
 private enum class Hit {
     TOP,
@@ -166,11 +168,6 @@ class Controls(val host: Windows) : View(host.app) {
         host.main.postDelayed(releaseIdle, 1500)
     }
 
-    fun pickerDim(fraction: Float) {
-        if (fraction > 0f) attach()
-        dim.picker(fraction)
-    }
-
     private fun updateFrameRate() {
         val rate = if (host.config.flyme && host.tasks.values.any { it.animatingFrame })
             FLYME_ANIMATION_RATE else REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
@@ -272,115 +269,128 @@ class Controls(val host: Windows) : View(host.app) {
             return
         }
         if (highlight > 0f) {
-            c.save()
-            for (task in host.tasks.values) {
-                if (task.visible)
-                    c.clipOutPath(
-                        Path().apply {
-                            addRoundRect(task.visual, task.radius, task.radius, Path.Direction.CW)
-                        }
-                    )
+            c.withSave {
+                for (task in host.tasks.values) {
+                    if (task.visible)
+                        clipOutPath(
+                            Path().apply {
+                                addRoundRect(
+                                    task.visual,
+                                    task.radius,
+                                    task.radius,
+                                    Path.Direction.CW
+                                )
+                            }
+                        )
+                }
+                val r = RectF(host.screen)
+                r.inset(dp(24) * (1 - highlight), dp(36) * (1 - highlight))
+                ink.color = 0x4dc4c4c4
+                ink.alpha = (77 * highlight).toInt()
+                drawRoundRect(r, dp(32), dp(32), ink)
+                ink.style = Paint.Style.STROKE
+                ink.strokeWidth = 5f
+                ink.alpha = (204 * highlight).toInt()
+                drawRoundRect(r, dp(32), dp(32), ink)
+                ink.style = Paint.Style.FILL
             }
-            val r = RectF(host.screen)
-            r.inset(dp(24) * (1 - highlight), dp(36) * (1 - highlight))
-            ink.color = 0x4dc4c4c4
-            ink.alpha = (77 * highlight).toInt()
-            c.drawRoundRect(r, dp(32), dp(32), ink)
-            ink.style = Paint.Style.STROKE
-            ink.strokeWidth = 5f
-            ink.alpha = (204 * highlight).toInt()
-            c.drawRoundRect(r, dp(32), dp(32), ink)
-            ink.style = Paint.Style.FILL
-            c.restore()
         }
         val frontToBack = host.tasks.values.toList().asReversed()
         for (t in frontToBack) {
             if (!t.visible && t.mode != Mode.PINNED && !t.exiting && t.cover == 0f) continue
             val b = t.visual
-            c.save()
-            for (other in frontToBack) {
-                if (other === t) break
-                if (other.visible || other.mode == Mode.PINNED) c.clipOutRect(other.visual)
-            }
-            t.snapshot?.let {
-                c.save()
-                c.clipPath(Path().apply { addRoundRect(b, t.radius, t.radius, Path.Direction.CW) })
-                ink.alpha = (255 * t.snapshotAlpha).roundToInt()
-                val dst =
-                    if (t.expanding) {
-                        val z = max(b.width() / it.width, b.height() / it.height)
-                        val x = b.centerX() - it.width * z / 2
-                        val y = b.centerY() - it.height * z / 2
-                        RectF(x, y, x + it.width * z, y + it.height * z)
-                    } else b
-                c.drawBitmap(it, null, dst, ink)
-                c.restore()
-            }
-            if (t.border > .01f) {
-                ink.color = Color.WHITE
-                ink.alpha = (t.border * t.alpha * host.recents.reveal(t.id) * 130).roundToInt()
-                ink.style = Paint.Style.STROKE
-                ink.strokeWidth = dp(7)
-                val outer = RectF(b).apply { inset(-dp(3), -dp(3)) }
-                c.drawRoundRect(outer, dp(16), dp(16), ink)
-                ink.style = Paint.Style.FILL
-            }
-            if (t.notificationOpening && t.cover > .01f) {
-                drawNotificationCard(
-                    c,
-                    b,
-                    t.radius,
-                    t.notificationIcon ?: t.icon,
-                    t.cover,
-                    ink,
-                    host,
-                )
-            } else if (t.cover > .01f && host.config.flyme) {
-                ink.color = 0xa6333333.toInt()
-                ink.alpha = (t.cover * 166).roundToInt()
-                c.drawRoundRect(b, dp(9), dp(9), ink)
-                ink.color = Color.WHITE
-                ink.alpha = (t.cover * 180).roundToInt()
-                c.drawRoundRect(b.centerX() - dp(1), b.centerY() - dp(13),
-                    b.centerX() + dp(1), b.centerY() + dp(13), dp(1), dp(1), ink)
-            } else if (t.cover > .01f) {
-                ink.color = Color.WHITE
-                ink.alpha = (t.cover * 190).roundToInt()
-                c.drawRoundRect(b, t.radius, t.radius, ink)
-                val d = min(dp(56), min(b.width(), b.height()) * .88f).roundToInt()
-                val x = (b.centerX() - d / 2).roundToInt()
-                val y = (b.centerY() - d / 2).roundToInt()
-                t.icon?.let {
-                    it.setBounds(x, y, x + d, y + d)
-                    it.alpha = (255 * t.cover).roundToInt()
-                    it.draw(c)
+            c.withSave {
+                for (other in frontToBack) {
+                    if (other === t) break
+                    if (other.visible || other.mode == Mode.PINNED) clipOutRect(other.visual)
+                }
+                t.snapshot?.let {
+                    withClip(Path().apply {
+                        addRoundRect(
+                            b,
+                            t.radius,
+                            t.radius,
+                            Path.Direction.CW
+                        )
+                    }) {
+                        ink.alpha = (255 * t.snapshotAlpha).roundToInt()
+                        val dst =
+                            if (t.expanding) {
+                                val z = max(b.width() / it.width, b.height() / it.height)
+                                val x = b.centerX() - it.width * z / 2
+                                val y = b.centerY() - it.height * z / 2
+                                RectF(x, y, x + it.width * z, y + it.height * z)
+                            } else b
+                        drawBitmap(it, null, dst, ink)
+                    }
+                }
+                if (t.border > .01f) {
+                    ink.color = Color.WHITE
+                    ink.alpha = (t.border * t.alpha * host.recents.reveal(t.id) * 130).roundToInt()
+                    ink.style = Paint.Style.STROKE
+                    ink.strokeWidth = dp(7)
+                    val outer = RectF(b).apply { inset(-dp(3), -dp(3)) }
+                    drawRoundRect(outer, dp(16), dp(16), ink)
+                    ink.style = Paint.Style.FILL
+                }
+                if (t.notificationOpening && t.cover > .01f) {
+                    drawNotificationCard(
+                        this,
+                        b,
+                        t.radius,
+                        t.notificationIcon ?: t.icon,
+                        t.cover,
+                        ink,
+                        host,
+                    )
+                } else if (t.cover > .01f && host.config.flyme) {
+                    ink.color = 0xa6333333.toInt()
+                    ink.alpha = (t.cover * 166).roundToInt()
+                    drawRoundRect(b, dp(9), dp(9), ink)
+                    ink.color = Color.WHITE
+                    ink.alpha = (t.cover * 180).roundToInt()
+                    drawRoundRect(
+                        b.centerX() - dp(1), b.centerY() - dp(13),
+                        b.centerX() + dp(1), b.centerY() + dp(13), dp(1), dp(1), ink
+                    )
+                } else if (t.cover > .01f) {
+                    ink.color = Color.WHITE
+                    ink.alpha = (t.cover * 190).roundToInt()
+                    drawRoundRect(b, t.radius, t.radius, ink)
+                    val d = min(dp(56), min(b.width(), b.height()) * .88f).roundToInt()
+                    val x = (b.centerX() - d / 2).roundToInt()
+                    val y = (b.centerY() - d / 2).roundToInt()
+                    t.icon?.let {
+                        it.setBounds(x, y, x + d, y + d)
+                        it.alpha = (255 * t.cover).roundToInt()
+                        it.draw(this)
+                    }
+                }
+                if (!host.config.flyme && t.decorAlpha > 0 && t.corner > 0) {
+                    ink.color = Color.WHITE
+                    ink.alpha = (255 * t.corner * t.decorAlpha).roundToInt()
+                    ink.style = Paint.Style.STROKE
+                    ink.strokeCap = Paint.Cap.ROUND
+                    ink.strokeWidth = dp(5) + dp(1) * t.hold
+                    ink.setShadowLayer(dp(3), 0f, dp(1), 0x66000000)
+                    val radius = dp(20) + dp(3) * t.hold
+                    val offset = dp(17) - dp(5) * t.hold / 2
+                    val x = if (t.cornerRight) b.right - offset else b.left + offset
+                    val cy = b.bottom - offset
+                    drawArc(
+                        x - radius,
+                        cy - radius,
+                        x + radius,
+                        cy + radius,
+                        if (t.cornerRight) 5f else 95f,
+                        80f,
+                        false,
+                        ink,
+                    )
+                    ink.clearShadowLayer()
+                    ink.style = Paint.Style.FILL
                 }
             }
-            if (!host.config.flyme && t.decorAlpha > 0 && t.corner > 0) {
-                ink.color = Color.WHITE
-                ink.alpha = (255 * t.corner * t.decorAlpha).roundToInt()
-                ink.style = Paint.Style.STROKE
-                ink.strokeCap = Paint.Cap.ROUND
-                ink.strokeWidth = dp(5) + dp(1) * t.hold
-                ink.setShadowLayer(dp(3), 0f, dp(1), 0x66000000)
-                val radius = dp(20) + dp(3) * t.hold
-                val offset = dp(17) - dp(5) * t.hold / 2
-                val x = if (t.cornerRight) b.right - offset else b.left + offset
-                val cy = b.bottom - offset
-                c.drawArc(
-                    x - radius,
-                    cy - radius,
-                    x + radius,
-                    cy + radius,
-                    if (t.cornerRight) 5f else 95f,
-                    80f,
-                    false,
-                    ink,
-                )
-                ink.clearShadowLayer()
-                ink.style = Paint.Style.FILL
-            }
-            c.restore()
         }
         host.split.draw(c)
         menu.draw(c)
@@ -477,11 +487,11 @@ class Controls(val host: Windows) : View(host.app) {
             velocity = VelocityTracker.obtain()
             if (target.hit == Hit.LEFT || target.hit == Hit.RIGHT) {
                 t.cornerRight = target.hit == Hit.RIGHT
-                t.corner(true, true)
+                t.corner(show = true, pressed = true)
             }
             if (t.mode != Mode.PINNED) host.raise(t)
         }
-        val (t, hit) = touched ?: return true
+        val (task, hit) = touched ?: return true
         val dx = e.x - downX
         val dy = e.y - downY
         velocity?.addMovement(e)
@@ -489,15 +499,15 @@ class Controls(val host: Windows) : View(host.app) {
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging && hypot(dx, dy) > ViewConfiguration.get(context).scaledTouchSlop) {
                     dragging = true
-                    start.set(t.box)
-                    t.startDrag()
-                    if (pending === t) pending = null
+                    start.set(task.box)
+                    task.startDrag()
+                    if (pending === task) pending = null
                 }
                 if (!dragging) return true
                 when (hit) {
                     Hit.LEFT,
-                    Hit.RIGHT -> resize(t, hit == Hit.LEFT, dx, dy, false)
-                    Hit.BOTTOM -> bottom(t, dx, dy)
+                    Hit.RIGHT -> resize(task, hit == Hit.LEFT, dx, dy, false)
+                    Hit.BOTTOM -> bottom(task, dx, dy)
                     Hit.TOP,
                     Hit.MINI,
                     Hit.BUBBLE -> {
@@ -509,7 +519,7 @@ class Controls(val host: Windows) : View(host.app) {
                         }
                     }
                 }
-                t.follow.move(goal)
+                task.follow.move(goal)
             }
             MotionEvent.ACTION_CANCEL,
             MotionEvent.ACTION_UP -> {
@@ -519,30 +529,30 @@ class Controls(val host: Windows) : View(host.app) {
                 velocity?.recycle()
                 velocity = null
                 touched = null
-                t.moving = false
-                t.follow.stop()
+                task.moving = false
+                task.follow.stop()
                 val maximize = full
                 if (hit != Hit.BOTTOM || e.actionMasked == MotionEvent.ACTION_CANCEL) preview(false)
-                if (hit == Hit.LEFT || hit == Hit.RIGHT) t.corner(true)
+                if (hit == Hit.LEFT || hit == Hit.RIGHT) task.corner(true)
                 if (e.actionMasked == MotionEvent.ACTION_CANCEL) {
-                    if (pending === t) pending = null
-                    if (dragging) t.rollback(start)
+                    if (pending === task) pending = null
+                    if (dragging) task.rollback(start)
                     dragging = false
                     return true
                 }
                 if (!dragging) {
                     when (hit) {
-                        Hit.TOP -> if (abs(e.x - start.centerX()) <= dp(35)) menu.open(t)
+                        Hit.TOP -> if (abs(e.x - start.centerX()) <= dp(35)) menu.open(task)
                         Hit.MINI ->
-                            if (pending === t) {
+                            if (pending === task) {
                                 pending = null
-                                t.exit(false)
+                                task.exit(false)
                             } else {
-                                pending = t
+                                pending = task
                                 host.main.postDelayed(singleTap, 200)
                             }
-                        Hit.BUBBLE -> t.restore(true)
-                        else -> t.render()
+                        Hit.BUBBLE -> task.restore(true)
+                        else -> task.render()
                     }
                     return true
                 }
@@ -551,37 +561,37 @@ class Controls(val host: Windows) : View(host.app) {
                 val py = e.y + vy / 5.04f
                 when (hit) {
                     Hit.BOTTOM -> {
-                        bottom(t, dx, dy)
+                        bottom(task, dx, dy)
                         preview(false)
                         android.util.Log.i(
                             TAG,
-                            "bottom ${t.id} dy=$dy vy=$vy scale=${goal.width()/t.logical.width()}",
+                            "bottom ${task.id} dy=$dy vy=$vy scale=${goal.width()/task.logical.width()}",
                         )
                         when {
                             host.config.flyme && dy < -dp(24) ->
-                                t.mini(goal.centerX() > width / 2, host.safe.top.toFloat())
-                            t.temporary && dy < -80 -> t.fling(start)
+                                task.mini(goal.centerX() > width / 2, host.safe.top.toFloat())
+                            task.temporary && dy < -80 -> task.fling(start)
                             dy < 0 && abs(vy) < 1000 && miniCandidate ->
-                                t.mini(goal.centerX() > width / 2, goal.top)
-                            dy < -80 && vy < -1000 -> t.fling(start)
+                                task.mini(goal.centerX() > width / 2, goal.top)
+                            dy < -80 && vy < -1000 -> task.fling(start)
                             dy > 80 && vy > 1000 || dy > if (width > height) 25 else 300 ->
-                                t.exit(false)
-                            else -> t.rollback(start)
+                                task.exit(false)
+                            else -> task.rollback(start)
                         }
                     }
                     Hit.LEFT,
                     Hit.RIGHT -> {
-                        resize(t, hit == Hit.LEFT, dx, dy, true)
-                        if (miniCandidate) t.mini(goal.centerX() > width / 2, start.top)
-                        else t.resizeTo(goal, !host.config.locked)
+                        resize(task, hit == Hit.LEFT, dx, dy, true)
+                        if (miniCandidate) task.mini(goal.centerX() > width / 2, start.top)
+                        else task.resizeTo(goal, !host.config.locked)
                     }
                     Hit.TOP ->
                         when {
-                            maximize -> t.exit(false)
-                            shouldPin(false, e.x, e.y, vx, vy) -> t.pin(right, py)
-                            e.y < host.safe.top + dp(24) -> t.mini(right, host.safe.top.toFloat())
+                            maximize -> task.exit(false)
+                            shouldPin(false, e.x, e.y, vx, vy) -> task.pin(right, py)
+                            e.y < host.safe.top + dp(24) -> task.mini(right, host.safe.top.toFloat())
                             else ->
-                                t.resizeTo(
+                                task.resizeTo(
                                     RectF(start).apply { offset(dx + vx / 5.04f, dy + vy / 5.04f) },
                                     false,
                                 )
@@ -589,19 +599,19 @@ class Controls(val host: Windows) : View(host.app) {
                     Hit.MINI ->
                         when {
                             host.config.flyme && e.y > height - dp(80) ->
-                                t.exit(true, end = RectF(goal).apply { offsetTo(left, host.screen.height().toFloat()) })
+                                task.exit(true, end = RectF(goal).apply { offsetTo(left, host.screen.height().toFloat()) })
                             py < 100 && vy < -1500 ->
-                                t.exit(
+                                task.exit(
                                     true,
                                     end = RectF(goal).apply { offsetTo(left, -height() - 100) },
                                 )
-                            shouldPin(true, e.x, e.y, vx, vy) -> t.pin(right, py)
-                            else -> t.mini(right, goal.top + vy / 5.04f)
+                            shouldPin(true, e.x, e.y, vx, vy) -> task.pin(right, py)
+                            else -> task.mini(right, goal.top + vy / 5.04f)
                         }
                     Hit.BUBBLE ->
-                        if (abs(dx) > abs(dy) && (if (t.right) -dx else dx) > dp(28))
-                            t.restore(true)
-                        else t.pin(right, py)
+                        if (abs(dx) > abs(dy) && (if (task.right) -dx else dx) > dp(28))
+                            task.restore(true)
+                        else task.pin(right, py)
                 }
             }
         }

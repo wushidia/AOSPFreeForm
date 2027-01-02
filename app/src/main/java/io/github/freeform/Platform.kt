@@ -30,7 +30,7 @@ fun Any.field(name: String): Any? =
         .get(this)
 
 fun Any.call(name: String, vararg args: Any?): Any? {
-    val type = if (this is Class<*>) this else javaClass
+    val type = this as? Class<*> ?: javaClass
     val method =
         methods.getOrPut(Triple(type, name, args.size)) {
             generateSequence(type as Class<*>?) { it.superclass }
@@ -65,10 +65,10 @@ private val surfaceCopy by lazy {
     SurfaceControl::class.java.getConstructor(SurfaceControl::class.java, String::class.java)
 }
 
-fun SurfaceControl.copyForTask() = surfaceCopy.newInstance(this, TAG)
+fun SurfaceControl.copyForTask(): SurfaceControl = surfaceCopy.newInstance(this, TAG)
 
 class Change(private val token: Any) {
-    val transaction = wct.getConstructor().newInstance()
+    val transaction: Any = wct.getConstructor().newInstance()
 
     fun bounds(rect: Rect) {
         transaction.call("setBounds", token, rect)
@@ -151,8 +151,8 @@ inline fun change(token: Any, block: Change.() -> Unit) = Change(token).apply(bl
 val atm by lazy { Class.forName("android.app.ActivityTaskManager").call("getService")!! }
 
 @Suppress("UNCHECKED_CAST")
-fun Windows.recentTasks() =
-    atm.call("getTasks", tasks.size + 10, false, false, 0) as List<RunningTaskInfo>
+fun Windows.recentTasks(limit: Int = tasks.size + 10) =
+    atm.call("getTasks", limit, false, false, 0) as List<RunningTaskInfo>
 
 fun Windows.foreground() =
     recentTasks().firstOrNull { it.isVisible && it.focused && it.mode == 1 && it.standard }
@@ -212,7 +212,7 @@ fun launchFrame(screen: Rect, width: Int, height: Int, landscape: Boolean, scree
 
 fun Rect.captionHeight(density: Float) = minOf((60 * density).roundToInt(), height() / 3)
 
-fun options(rect: Rect) =
+fun options(rect: Rect): ActivityOptions =
     ActivityOptions.makeBasic().apply {
         call("setLaunchWindowingMode", FREEFORM)
         launchBounds = rect

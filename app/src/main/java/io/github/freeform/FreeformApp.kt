@@ -9,6 +9,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class FreeformApp : Application(), XposedServiceHelper.OnServiceListener {
     val service = MutableStateFlow<XposedService?>(null)
+    private var localCatalog: LauncherCatalog? = null
+    internal fun pickerCatalog() = localCatalog ?: LauncherCatalog(this).also { localCatalog = it }
+
+    internal val pickerIcons by lazy {
+        val icons = FlymePickerIcons(this)
+        observeLaunchers {
+            icons.clear()
+            localCatalog = localCatalog?.replacement()?.also { it.preload() }
+        }
+        icons
+    }
 
     override fun onCreate() {
         super.onCreate()

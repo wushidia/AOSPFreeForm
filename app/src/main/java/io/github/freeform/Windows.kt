@@ -65,19 +65,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     val transforms = ConcurrentHashMap<Int, Transform>()
     val notifications = Notifications(this)
     val sidebar = Sidebar(this)
-    var catalog = LauncherCatalog(this)
+    var catalog = LauncherCatalog(app)
         private set
     private val screenRatios = ConcurrentHashMap<String, Boolean>()
-    private val launcherChanges = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            // A replacement sends PACKAGE_ADDED once the new package is ready.
-            if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
-                intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
-            intent.data?.schemeSpecificPart?.let { screenRatios.remove(it) }
-            catalog = catalog.replacement()
-            catalog.preload()
-        }
-    }
+    private lateinit var launcherChanges: BroadcastReceiver
     val wheel = FlymeWheel(this)
     internal var flymePinPosition: FlymePinPosition? = null
     // Share SystemUI's Shell component, including after an LSPosed reload.
@@ -91,6 +82,11 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     val recents = RecentsBridge(this)
     private val sources = ConcurrentHashMap<String, Launch>()
 
+    // The picker and the module settings can be open in different tasks.
+    private val RunningTaskInfo.sourceKey
+        get() = if (baseIntent.component == flymePickerComponent) flymePickerComponent.className
+            else (baseActivity ?: baseIntent.component)?.packageName
+
     fun iconLaunch(task: RunningTaskInfo): Boolean {
         if (
             task.taskId in iconLaunches ||
@@ -98,9 +94,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 notifications.matches(task)
         )
             return true
-        val pkg =
-            task.baseActivity?.packageName ?: task.baseIntent.component?.packageName ?: return false
-        return sources[pkg]?.icon == true
+        return task.sourceKey?.let { sources[it]?.icon } == true
     }
 
     fun overview() {
@@ -277,7 +271,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         if (!config.enabled) {
             recents.clear()
             split.clear()
-            tasks.values.toList().forEach { it.exit(false, false) }
+            tasks.values.toList().forEach { it.exit(it.isFlymePicker, false) }
         } else if (
             config.flyme && config.flymeSize != before.flymeSize ||
                 config.width != before.width ||
@@ -290,8 +284,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             sidebar.refresh()
             wheel.hide()
             if (before.theme != config.theme) {
+                flymePicker?.exit(true, false)
                 decor.detach()
-                tasks.values.forEach { it.themeChanged() }
+                tasks.values.forEach { if (!it.isFlymePicker) it.themeChanged() }
                 if (active() && tasks.isNotEmpty()) decor.attach()
             }
         }
@@ -307,6 +302,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             recents.clear()
             sidebar.hide()
             wheel.hide()
+            flymePicker?.exit(true, false)
             decor.detach()
         } else {
             sidebar.ensure()
@@ -341,26 +337,21 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             }
         }
 
-    fun launchers() =
-        app.packageManager
-            .queryIntentActivities(
-                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),
-                0,
-            )
-            .distinctBy { it.activityInfo.packageName }
-            .filter { it.activityInfo.packageName != PACKAGE }
-
     private val packages =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (sentFromPackage != PACKAGE) return
+                if (intent.action == FLYME_PICKER_ACTION) {
+                    onFlymePickerAction(intent)
+                    return
+                }
                 val reply =
                     intent.getParcelableExtra("result", ResultReceiver::class.java) ?: return
                 val pending = goAsync()
                 java.util.concurrent.ForkJoinPool.commonPool().execute {
                     try {
                         val pm = app.packageManager
-                        val list = launchers()
+                        val list = app.launchers()
                         reply.send(
                             0,
                             Bundle().apply {
@@ -439,13 +430,14 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         recents.start()
         prefs.registerOnSharedPreferenceChangeListener(listener)
         app.registerReceiver(external, IntentFilter(OPEN), Context.RECEIVER_EXPORTED)
-        app.registerReceiver(packages, IntentFilter(APP_LIST), Context.RECEIVER_EXPORTED)
-        app.registerReceiver(launcherChanges, IntentFilter().apply {
-            addAction(Intent.ACTION_PACKAGE_ADDED)
-            addAction(Intent.ACTION_PACKAGE_REMOVED)
-            addAction(Intent.ACTION_PACKAGE_CHANGED)
-            addDataScheme("package")
-        }, Context.RECEIVER_NOT_EXPORTED)
+        app.registerReceiver(packages, IntentFilter(APP_LIST).apply {
+            addAction(FLYME_PICKER_ACTION)
+        }, Context.RECEIVER_EXPORTED)
+        launcherChanges = app.observeLaunchers { pkg ->
+            pkg?.let { screenRatios.remove(it) }
+            catalog = catalog.replacement()
+            catalog.preload()
+        }
         app.registerReceiver(
             events,
             IntentFilter().apply {
@@ -520,10 +512,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         val src =
             notifications.take(info)
                 ?: sources.remove(id.toString())
-                ?: (info.baseActivity ?: info.baseIntent.component)?.let {
-                    sources.remove(it.packageName)
-                }
+                ?: info.sourceKey?.let { sources.remove(it) }
         task.begin(mini, saved, src)
+        if (saved == null) dismissPickerBehind(task)
         if (saved == null && task.mode == Mode.NORMAL && !info.focused)
             atm.call("setFocusedTask", id)
         decor.attach()
@@ -581,6 +572,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         if (!wasVisible && info.isVisible && task.mode == Mode.PINNED && !task.parkedMini && task.settled())
             task.restore()
         else task.render()
+        if (!wasVisible) dismissPickerBehind(task)
     }
 
     // The default Shell handler may rewrite the leash after the decor callbacks.
@@ -614,6 +606,16 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         if (reorder && task.mode == Mode.NORMAL && !task.info.focused)
             atm.call("setFocusedTask", task.id)
         tasks.values.forEach { it.render() }
+        dismissPickerBehind(task)
+    }
+
+    internal val flymePicker get() = tasks.values.lastOrNull { it.isFlymePicker && !it.exiting }
+
+    // Keep the picker and its dim until the new NORMAL has a visible leash.
+    // This also handles a Pin restored directly through Controls.
+    private fun dismissPickerBehind(task: FloatingTask) {
+        if (config.flyme && !task.isFlymePicker && task.dimsBackground && topFlymeNormal() === task)
+            flymePicker?.exit(true)
     }
 
     internal fun topFlymeNormal() = tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
@@ -637,6 +639,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     // Our temporary flag also covers shares, logins and notification tasks.
     internal fun flymeSwapTarget(): FloatingTask? {
         val task = topFlymeNormal() ?: return null
+        if (task.isFlymePicker) return null
         val activity = task.info.baseActivity ?: task.info.baseIntent.component ?: return task
         val tools = "com.flyme.systemuitools.windowmode.views."
         if (activity.className == tools + "SlideLaunchAppSettings") return null
@@ -732,7 +735,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
 
     fun launch(pkg: String, rect: RectF, drop: PointF? = null, wheelRight: Boolean? = null): Boolean {
-        val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == pkg }
+        val open = tasks.values.lastOrNull { !it.isFlymePicker && it.info.baseActivity?.packageName == pkg }
         if (open != null) {
             open.restore(wheelRight = wheelRight)
             return true

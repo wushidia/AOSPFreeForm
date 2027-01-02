@@ -3,6 +3,8 @@ package io.github.freeform
 import android.graphics.*
 import android.view.*
 import kotlin.math.*
+import androidx.core.graphics.withClip
+import androidx.core.graphics.withSave
 
 /** Flyme hit regions and gestures are independent of the original window controls. */
 class FlymeControls(private val host: Windows) {
@@ -54,6 +56,7 @@ class FlymeControls(private val host: Windows) {
             val task = pending ?: return false
             if (target?.task !== task || task.mode != Mode.MINI) return false
             forget(task)
+            host.flymePicker?.exit(true)
             task.exit(false)
             return true
         }
@@ -144,7 +147,9 @@ class FlymeControls(private val host: Windows) {
             }
         }
         for (t in handles) add(t, Part.HANDLER, t.enteringHandle ?: t.box)
-        normal?.let { t ->
+        // SlideLaunchAppSettings hides MoveHandlerWindow. Leave the Pins and
+        // their edge handles active, without a hidden bar intercepting taps.
+        normal?.takeUnless { it.isFlymePicker }?.let { t ->
             val b = t.visual
             // Corners win where the 180dp handler overlaps them on small windows.
             if (host.wideScreen) for (cy in listOf(b.top, b.bottom)) {
@@ -160,64 +165,75 @@ class FlymeControls(private val host: Windows) {
 
     fun draw(c: Canvas) {
         val ordered = host.tasks.values.sortedByDescending { it.layer }
+        val pickerVisible = host.flymePicker?.visible == true
         for (t in ordered) {
             if (!t.visible && !t.exiting) continue
             val b = t.visual
-            c.save()
-            for (other in ordered) {
-                if (other === t) break
-                if (other.visible) c.clipOutRect(other.visual)
-            }
-            t.snapshot?.let { bitmap ->
-                c.save()
-                c.clipPath(outline(t, b))
-                pen.alpha = (255 * t.snapshotAlpha).toInt()
-                c.drawBitmap(bitmap, null, b, pen)
-                c.restore()
-            }
-            if (t.notificationOpening && t.cover > .01f) {
-                drawNotificationCard(c, b, t.radius, t.notificationIcon ?: t.icon,
-                    t.cover, pen, host)
-            }
-            val barFrame = t.flymeExitBar ?: b
-            val followPin = t.flymeBarToPin && !barFrame.isEmpty
-            val bottom = if (followPin) b.bottom else barFrame.bottom
-            if ((t.flymeExitBar != null || t.mode == Mode.NORMAL && !t.expanding) &&
-                t.decorAlpha > 0 && (host.ime == 0 || bottom < host.ime)) {
-                // HandlerWindowState.postWindowToLeash keeps the release geometry
-                // local to the animation. Apply that transform to the bar as well.
-                if (followPin) {
-                    c.translate(b.left, b.top)
-                    c.scale(b.width() / barFrame.width(), b.height() / barFrame.height())
-                    c.translate(-barFrame.left, -barFrame.top)
+            c.withSave {
+                for (other in ordered) {
+                    if (other === t) break
+                    if (other.visible) clipOutRect(other.visual)
                 }
-                val a = (255 * t.decorAlpha * t.alpha).toInt().coerceIn(0, 255)
-                pen.color = Color.WHITE
-                pen.alpha = a
-                pen.setShadowLayer(dp(2), 0f, dp(1), 0x55000000)
-                val scale = if (t.flymeBarActive || t.flymeExitBar != null) barFrame.width() / t.normal.width() else 1f
-                val half = (barPx(96) * scale).roundToInt() * .5f * t.flymeBarScale
-                val radius = (barPx(3) * scale).roundToInt() * .5f
-                val thick = radius * t.flymeBarScale
-                val margin = (barPx(10) * scale).roundToInt() + radius
-                val offset = if (followPin) mix(barPx(46) * .5f, margin, t.flymeBarScale)
+                t.snapshot?.let { bitmap ->
+                    withClip(outline(t, b)) {
+                        pen.alpha = (255 * t.snapshotAlpha).toInt()
+                        drawBitmap(bitmap, null, b, pen)
+                    }
+                }
+                if (t.notificationOpening && t.cover > .01f) {
+                    drawNotificationCard(
+                        this, b, t.radius, t.notificationIcon ?: t.icon,
+                        t.cover, pen, host
+                    )
+                }
+                val barFrame = t.flymeExitBar ?: b
+                val followPin = t.flymeBarToPin && !barFrame.isEmpty
+                val bottom = if (followPin) b.bottom else barFrame.bottom
+                if (!pickerVisible && !t.isFlymePicker &&
+                    (t.flymeExitBar != null || t.mode == Mode.NORMAL && !t.expanding) &&
+                    t.decorAlpha > 0 && (host.ime == 0 || bottom < host.ime)
+                ) {
+                    // HandlerWindowState.postWindowToLeash keeps the release geometry
+                    // local to the animation. Apply that transform to the bar as well.
+                    if (followPin) {
+                        translate(b.left, b.top)
+                        scale(b.width() / barFrame.width(), b.height() / barFrame.height())
+                        translate(-barFrame.left, -barFrame.top)
+                    }
+                    val a = (255 * t.decorAlpha * t.alpha).toInt().coerceIn(0, 255)
+                    pen.color = Color.WHITE
+                    pen.alpha = a
+                    pen.setShadowLayer(dp(2), 0f, dp(1), 0x55000000)
+                    val scale =
+                        if (t.flymeBarActive || t.flymeExitBar != null) barFrame.width() / t.normal.width() else 1f
+                    val half = (barPx(96) * scale).roundToInt() * .5f * t.flymeBarScale
+                    val radius = (barPx(3) * scale).roundToInt() * .5f
+                    val thick = radius * t.flymeBarScale
+                    val margin = (barPx(10) * scale).roundToInt() + radius
+                    val offset = if (followPin) mix(barPx(46) * .5f, margin, t.flymeBarScale)
                     else margin * (2 - t.flymeBarScale)
-                val x = if (host.wideScreen) t.controlX(barFrame, offset) else barFrame.centerX()
-                val y = if (host.wideScreen) barFrame.centerY() else barFrame.bottom + offset
-                val rx = if (host.wideScreen) thick else half
-                val ry = if (host.wideScreen) half else thick
-                c.drawRoundRect(x - rx, y - ry, x + rx, y + ry, thick, thick, pen)
-                if (target?.part == Part.RESIZE && target?.task === t && dragging) {
-                    pen.alpha = 255
-                    pen.textAlign = Paint.Align.CENTER
-                    pen.textSize = dp(14)
-                    if (host.wideScreen) c.drawText("$resizeSize%", t.controlX(b, dp(40)), b.centerY(), pen)
-                    else c.drawText("$resizeSize%", b.centerX(), b.bottom + dp(33), pen)
-                    pen.textAlign = Paint.Align.LEFT
+                    val x =
+                        if (host.wideScreen) t.controlX(barFrame, offset) else barFrame.centerX()
+                    val y = if (host.wideScreen) barFrame.centerY() else barFrame.bottom + offset
+                    val rx = if (host.wideScreen) thick else half
+                    val ry = if (host.wideScreen) half else thick
+                    drawRoundRect(x - rx, y - ry, x + rx, y + ry, thick, thick, pen)
+                    if (target?.part == Part.RESIZE && target?.task === t && dragging) {
+                        pen.alpha = 255
+                        pen.textAlign = Paint.Align.CENTER
+                        pen.textSize = dp(14)
+                        if (host.wideScreen) drawText(
+                            "$resizeSize%",
+                            t.controlX(b, dp(40)),
+                            b.centerY(),
+                            pen
+                        )
+                        else drawText("$resizeSize%", b.centerX(), b.bottom + dp(33), pen)
+                        pen.textAlign = Paint.Align.LEFT
+                    }
+                    pen.clearShadowLayer()
                 }
-                pen.clearShadowLayer()
             }
-            c.restore()
         }
     }
 
@@ -311,11 +327,12 @@ class FlymeControls(private val host: Windows) {
         // Flyme mirrors the distance for a right-hand window but always checks raw X velocity.
         val fling = 1500f
         val speed = if (host.wideScreen) vx else vy
-        when {
-            barState == BarState.MINI && speed <= fling -> t.flymeMini()
-            barState == BarState.FULLSCREEN && speed >= -fling -> t.exit(false)
-            barState == BarState.NORMAL && host.config.edge && !host.wideScreen &&
-                abs(dx) > barThreshold && vx * sign(dx) >= -fling -> t.pin(dx > 0f, goal.centerY())
+        when (barState) {
+            BarState.MINI if speed <= fling -> t.flymeMini()
+            BarState.FULLSCREEN if speed >= -fling -> t.exit(false)
+            BarState.NORMAL if host.config.edge && !host.wideScreen &&
+                    abs(dx) > barThreshold && vx * sign(dx) >= -fling -> t.pin(dx > 0f, goal.centerY())
+
             else -> t.returnFlymeBar()
         }
     }

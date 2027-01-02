@@ -7,7 +7,9 @@ import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.view.*
 import android.view.animation.PathInterpolator
+import androidx.core.content.res.ResourcesCompat
 import kotlin.math.*
+import androidx.core.graphics.withSave
 
 private val wheelTick = VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
 private val bypass = VibrationAttributes::class.java
@@ -33,7 +35,9 @@ class FlymeWheel(private val host: Windows) {
     private data class Item(val pkg: String?, val icon: Drawable, val label: String)
     private val items = mutableListOf<Item>()
     private val boxes = mutableListOf<RectF>()
-    private val picker = FlymeAppPicker(host)
+    internal var recentApps: Array<String>? = null
+        private set
+    private var gesture = 0
     private var right = false
     private var selected = -1
     private var state = State.HIDDEN
@@ -67,19 +71,22 @@ class FlymeWheel(private val host: Windows) {
             // The new window's surface is valid by its first draw, even on a fast reopen.
             if (showing) host.decor.wheelDim(this)
             boxes.forEachIndexed { i, b ->
-                c.save()
-                val dx = wheelX - b.centerX()
-                c.translate(dx * (1 - reach) + if (this@FlymeWheel.right) -shift else shift, (height - b.centerY()) * (1 - reach))
-                c.rotate(spin, b.centerX(), b.centerY())
-                val scale = if (selected == i) 1.18f else zoom
-                c.scale(scale, scale, b.centerX(), b.centerY())
-                if (selected == i) {
-                    paint.color = 0x55ffffff
-                    c.drawCircle(b.centerX(), b.centerY(), b.width() * .65f, paint)
+                c.withSave {
+                    val dx = wheelX - b.centerX()
+                    translate(
+                        dx * (1 - reach) + if (this@FlymeWheel.right) -shift else shift,
+                        (height - b.centerY()) * (1 - reach)
+                    )
+                    rotate(spin, b.centerX(), b.centerY())
+                    val scale = if (selected == i) 1.18f else zoom
+                    scale(scale, scale, b.centerX(), b.centerY())
+                    if (selected == i) {
+                        paint.color = 0x55ffffff
+                        drawCircle(b.centerX(), b.centerY(), b.width() * .65f, paint)
+                    }
+                    val item = items[i]
+                    item.icon.draw(this)
                 }
-                val item = items[i]
-                item.icon.draw(c)
-                c.restore()
             }
         }
 
@@ -140,18 +147,19 @@ class FlymeWheel(private val host: Windows) {
     private fun show() {
         items.clear()
         val pm = host.app.packageManager
-        val available = host.launchers().associateBy { it.activityInfo.packageName }
+        val available = host.catalog.entries?.associate { it.pkg to it.info }
+            ?: host.app.launchers().associateBy { it.activityInfo.packageName }
         val resources = pm.getResourcesForApplication(PACKAGE)
         host.config.flymeApps.asSequence().filter { (flymeActions[it]?.pkg ?: it) in available }
             .take(if (host.config.flymeMultiRing) OUTER_APPS + INNER_APPS else OUTER_APPS).forEach { key ->
                 val action = flymeActions[key]
-                if (action != null) items += Item(key, resources.getDrawable(action.icon, null), action.title)
+                if (action != null) items += Item(key, requireNotNull(ResourcesCompat.getDrawable(resources, action.icon, null)), action.title)
                 else {
                     val info = available.getValue(key)
                     items += Item(key, info.loadIcon(pm).launcherIcon(), info.loadLabel(pm).toString())
                 }
             }
-        items.add(min(OUTER_APPS, items.size), Item(null, resources.getDrawable(R.drawable.icon_gesture_more_app, null), "更多应用"))
+        items.add(min(OUTER_APPS, items.size), Item(null, requireNotNull(ResourcesCompat.getDrawable(resources, R.drawable.icon_gesture_more_app, null)), "更多应用"))
         layout()
         val lp = host.layout("FlymeWheel", -1, -1)
         // The corner gesture keeps its original input stream until release.
@@ -159,6 +167,8 @@ class FlymeWheel(private val host: Windows) {
         host.wm.addView(view, lp)
         state = State.OPENING
         animateWheel(true)
+        val current = ++gesture
+        host.prepareFlymePicker { if (gesture == current && interactive) recentApps = it }
         view.contentDescription = "Flyme 应用轮盘"
         host.main.removeCallbacks(timeout)
         host.main.postDelayed(timeout, 8000)
@@ -228,15 +238,15 @@ class FlymeWheel(private val host: Windows) {
         val count = min(OUTER_APPS + 1, items.size) // 更多始终在外圈末尾
         rings += Ring(outer, 0, count)
         if (items.size > count) rings += Ring(outer * .67f, count, items.size - count)
-        for (ring in rings) {
-            val half = min(dp(22), ring.radius * .135f)
-            repeat(ring.count) { slot ->
-                val angle = Math.toRadians(degrees(slot, ring.count))
-                val inward = sin(angle).toFloat() * ring.radius
+        for ((radius, start, count) in rings) {
+            val half = min(dp(22), radius * .135f)
+            repeat(count) { slot ->
+                val angle = Math.toRadians(degrees(slot, count))
+                val inward = sin(angle).toFloat() * radius
                 val x = wheelX + if (right) -inward else inward
-                val y = host.screen.height() - cos(angle).toFloat() * ring.radius
+                val y = host.screen.height() - cos(angle).toFloat() * radius
                 val box = RectF(x - half, y - half, x + half, y + half)
-                items[ring.start + slot].icon.bounds = Rect().also(box::round)
+                items[start + slot].icon.bounds = Rect().also(box::round)
                 boxes += box
             }
         }
@@ -262,14 +272,9 @@ class FlymeWheel(private val host: Windows) {
 
     private fun choose(index: Int) {
         val item = items.getOrNull(index) ?: return
-        if (item.pkg == null) {
-            hide()
-            picker.show(right)
-            return
-        }
         val origin = RectF(boxes[index])
-        // AppLauncherWindow starts Mini before asking GestureAppLauncher to
-        // close. Let the new task receive touches while the icons fade out.
+        // AppLauncherWindow starts Mini (including SlideLaunchAppSettings)
+        // before asking GestureAppLauncher to close.
         val params = view.layoutParams as WindowManager.LayoutParams
         params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         host.wm.updateViewLayout(view, params)
@@ -278,7 +283,7 @@ class FlymeWheel(private val host: Windows) {
     }
 
     fun hide() {
-        picker.hide()
+        recentApps = null
         host.main.removeCallbacks(timeout)
         animation.stop()
         if (showing) {

@@ -49,7 +49,8 @@ data class Transform(
 
 class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: SurfaceControl) {
     val id = info.taskId
-    val temporary = info.baseIntent.temporaryWindow
+    internal val isFlymePicker = info.baseIntent.component == flymePickerComponent
+    val temporary = isFlymePicker || info.baseIntent.temporaryWindow
     val token = info.tokenHandle
     val caption = TaskCaption(this)
     val icon = info.baseActivity?.let { host.app.packageManager.getApplicationIcon(it.packageName) }
@@ -124,7 +125,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     private fun pinRatio(frame: RectF): Float {
-        val (top, bottom) = pinRange()
+        val [top, bottom] = pinRange()
         return if (bottom == top) 0f else ((frame.top - top) / (bottom - top)).coerceIn(0f, 1f)
     }
 
@@ -134,7 +135,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun flymeMini() {
-        val (top, bottom) = pinRange()
+        val [top, bottom] = pinRange()
         val last = host.flymePinPosition
         val side = if (host.wideScreen) flymeWideRight else last?.right ?: true
         mini(side, mix(top, bottom, last?.ratio ?: 0f))
@@ -609,7 +610,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         when (mode) {
             Mode.NORMAL -> RectF(normal)
             Mode.MINI -> if (host.config.flyme) {
-                val (top, bottom) = pinRange()
+                val [top, bottom] = pinRange()
                 miniBox(right, mix(top, bottom, miniAnchor))
             } else miniBox(right, box.top)
             Mode.PINNED -> if (flymeParkedMini) {
@@ -986,6 +987,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun enterOverview() {
         if (mode != Mode.NORMAL || !visible || exiting || pinningNow) return
+        if (isFlymePicker) return exit(true)
         mini(true, host.safe.top.toFloat(), true)
     }
 

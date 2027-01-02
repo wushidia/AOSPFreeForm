@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">小窗</string>
+    <string name="flyme_more_apps">更多应用</string>
     <string name="module_description">AOSP小窗增强</string>
 </resources>

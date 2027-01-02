@@ -1,30 +1,79 @@
 package io.github.freeform
 
+import android.content.*
 import android.content.pm.ResolveInfo
-import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.os.Bundle
 import android.os.UserManager
 import android.util.Log
-import android.util.LruCache
 import java.text.Collator
 import java.util.concurrent.ForkJoinPool
 
-/** Shared by the sidebar and Flyme launcher. Package work never runs on the UI thread. */
-class LauncherCatalog(private val host: Windows) {
-    data class App(val info: ResolveInfo, val label: String, val initial: String) {
-        val pkg get() = info.activityInfo.packageName
+internal fun Context.launchers() =
+    packageManager
+        .queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        .distinctBy { it.activityInfo.packageName }
+        .filter { it.activityInfo.packageName != PACKAGE }
+
+internal fun Context.observeLaunchers(changed: (String?) -> Unit): BroadcastReceiver {
+    val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // PACKAGE_ADDED follows a replacement once the new package is ready.
+            if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
+                intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            changed(intent.data?.schemeSpecificPart)
+        }
     }
-    private var entries: List<App>? = null
+    registerReceiver(receiver, IntentFilter().apply {
+        addAction(Intent.ACTION_PACKAGE_ADDED)
+        addAction(Intent.ACTION_PACKAGE_REMOVED)
+        addAction(Intent.ACTION_PACKAGE_CHANGED)
+        addDataScheme("package")
+    }, Context.RECEIVER_NOT_EXPORTED)
+    registerReceiver(receiver, IntentFilter(Intent.ACTION_LOCALE_CHANGED), Context.RECEIVER_NOT_EXPORTED)
+    return receiver
+}
+
+internal data class PickerApp(val component: ComponentName, val label: String, val initial: String) {
+    val pkg get() = component.packageName
+}
+
+// Flyme's AppLauncherBar and SlideLaunchAppSettings share a process. Pass just
+// the prepared names and sections across ours, keeping ResolveInfo and icons local.
+private fun List<PickerApp>.pickerData(): Bundle? {
+    // Keep large catalogs out of the activity launch transaction.
+    if (sumOf { it.pkg.length + it.component.className.length + it.label.length + 24 } > 96 * 1024)
+        return null
+    val apps = this
+    return Bundle().apply {
+        putParcelableArrayList("components", apps.mapTo(ArrayList()) { it.component })
+        putStringArray("labels", Array(apps.size) { apps[it].label })
+        putString("initials", apps.joinToString("") { it.initial })
+    }
+}
+
+internal fun Bundle.pickerApps(): List<PickerApp> {
+    val components = getParcelableArrayList("components", ComponentName::class.java)!!
+    val labels = getStringArray("labels")!!
+    val initials = getString("initials")!!
+    return components.indices.map { PickerApp(components[it], labels[it], initials[it].toString()) }
+}
+
+/** Shared by the sidebar and Flyme launcher. Package work never runs on the UI thread. */
+class LauncherCatalog(private val context: Context) {
+    data class App(val info: ResolveInfo, val label: String, val initial: String) {
+        val pkg: String get() = info.activityInfo.packageName
+        internal val entry = PickerApp(ComponentName(pkg, info.activityInfo.name), label, initial)
+    }
+    internal var entries: List<App>? = null
+        private set
+    internal var pickerEntries: List<PickerApp> = emptyList()
+        private set
+    internal var pickerData: Bundle? = null
+        private set
     private var loading = false
     private val callbacks = mutableListOf<(List<App>) -> Unit>()
-    private val icons = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
-    }
-    private val requests = ArrayDeque<Pair<App, (Bitmap) -> Unit>>()
-    private var decoding = 0
 
-    // Pending pickers follow the new list. In-flight icon decodes stay in the old cache.
-    fun replacement() = LauncherCatalog(host).also { next ->
+    fun replacement() = LauncherCatalog(context).also { next ->
         next.callbacks.addAll(callbacks)
         callbacks.clear()
     }
@@ -38,53 +87,27 @@ class LauncherCatalog(private val host: Windows) {
     fun preload() {
         if (entries != null || loading) return
         // Before the first unlock, PackageManager only returns Direct Boot aware launchers.
-        if (!host.app.getSystemService(UserManager::class.java).isUserUnlocked) return
+        if (!context.getSystemService(UserManager::class.java).isUserUnlocked) return
         loading = true
         ForkJoinPool.commonPool().execute {
-            val pm = host.app.packageManager
+            val pm = context.packageManager
             val transliterator = android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII; Upper")
-            val result = host.launchers().map { info ->
+            val result = context.launchers().map { info ->
                 val label = info.loadLabel(pm).toString()
                 val letter = transliterator.transliterate(label).trim().firstOrNull() ?: '#'
                 App(info, label, if (letter in 'A'..'Z') letter.toString() else "#")
             }.sortedWith(compareBy(Collator.getInstance()) { it.label })
-            host.main.post {
-                if (host.catalog !== this) return@post
+            val ordered = result.map { it.entry }.sortedBy { flymeAlphabet.indexOf(it.initial) }
+            val data = ordered.pickerData()
+            context.mainExecutor.execute {
                 entries = result
+                pickerEntries = ordered
+                pickerData = data
                 loading = false
                 Log.i(TAG, "Launcher catalog ready, apps=${result.size}")
                 val pending = callbacks.toList()
                 callbacks.clear()
                 pending.forEach { it(result) }
-            }
-        }
-    }
-
-    fun icon(app: App, ready: (Bitmap) -> Unit) {
-        icons.get(app.pkg)?.let { ready(it); return }
-        requests.addLast(app to ready)
-        decode()
-    }
-
-    private fun decode() {
-        while (decoding < 2 && requests.isNotEmpty()) {
-            val (app, ready) = requests.removeFirst()
-            val cached = icons.get(app.pkg)
-            if (cached != null) { ready(cached); continue }
-            decoding++
-            ForkJoinPool.commonPool().execute {
-                val size = host.dp(47)
-                val drawable = app.info.loadIcon(host.app.packageManager).launcherIcon()
-                val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                drawable.setBounds(0, 0, size, size)
-                drawable.draw(Canvas(bitmap))
-                bitmap.prepareToDraw()
-                host.main.post {
-                    decoding--
-                    icons.put(app.pkg, bitmap)
-                    ready(bitmap)
-                    decode()
-                }
             }
         }
     }

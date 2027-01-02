@@ -3,4 +3,8 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowBackground">@android:color/system_neutral1_50</item>
     </style>
+    <style name="FlymePickerTheme" parent="AppTheme">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowBackground">@color/fd_sys_color_surface_bright_default</item>
+    </style>
 </resources>

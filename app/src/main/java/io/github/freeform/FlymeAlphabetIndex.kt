@@ -9,7 +9,7 @@ import kotlin.math.min
 
 internal val flymeAlphabet = listOf("★") + ('A'..'Z').map(Char::toString) + "#"
 
-/** One rail for the SystemUI panel and Compose settings. Draw the popup in the
+/** One rail for the picker and Compose settings. Draw the popup in the
  * window overlay so it can follow the finger without stealing grid touches. */
 internal class FlymeAlphabetIndex(
     context: Context, private val muted: Int, private val blue: Int, scale: Float = 1f,
