@@ -285,11 +285,12 @@ class Controls(val host: Windows) : View(host.app) {
             r.inset(dp(24) * (1 - highlight), dp(36) * (1 - highlight))
             ink.color = 0x4dc4c4c4
             ink.alpha = (77 * highlight).toInt()
-            c.drawRoundRect(r, dp(32), dp(32), ink)
+            val previewRadius = host.displayRadius.takeIf { it > 0f } ?: dp(32)
+            c.drawRoundRect(r, previewRadius, previewRadius, ink)
             ink.style = Paint.Style.STROKE
             ink.strokeWidth = 5f
             ink.alpha = (204 * highlight).toInt()
-            c.drawRoundRect(r, dp(32), dp(32), ink)
+            c.drawRoundRect(r, previewRadius, previewRadius, ink)
             ink.style = Paint.Style.FILL
             c.restore()
         }
@@ -322,7 +323,9 @@ class Controls(val host: Windows) : View(host.app) {
                 ink.style = Paint.Style.STROKE
                 ink.strokeWidth = dp(7)
                 val outer = RectF(b).apply { inset(-dp(3), -dp(3)) }
-                c.drawRoundRect(outer, dp(16), dp(16), ink)
+                val outerRadius =
+                    (t.radius + dp(3)).coerceIn(0f, min(outer.width(), outer.height()) / 2f)
+                c.drawRoundRect(outer, outerRadius, outerRadius, ink)
                 ink.style = Paint.Style.FILL
             }
             if (t.notificationOpening && t.cover > .01f) {
@@ -363,8 +366,9 @@ class Controls(val host: Windows) : View(host.app) {
                 ink.strokeCap = Paint.Cap.ROUND
                 ink.strokeWidth = dp(5) + dp(1) * t.hold
                 ink.setShadowLayer(dp(3), 0f, dp(1), 0x66000000)
-                val radius = dp(20) + dp(3) * t.hold
-                val offset = dp(17) - dp(5) * t.hold / 2
+                val cornerR = max(dp(20), t.radius + dp(2))
+                val radius = cornerR + dp(3) * t.hold
+                val offset = (cornerR - dp(3)) - dp(5) * t.hold / 2
                 val x = if (t.cornerRight) b.right - offset else b.left + offset
                 val cy = b.bottom - offset
                 c.drawArc(

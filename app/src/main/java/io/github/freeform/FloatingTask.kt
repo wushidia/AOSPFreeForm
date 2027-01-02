@@ -30,8 +30,9 @@ data class Transform(
     val radius: Float,
     val alpha: Float,
     val visible: Boolean,
+    val maxCornerRadius: Float = Float.MAX_VALUE,
 ) {
-    val localRadius get() = radius * 2 / (sx + sy)
+    val localRadius get() = (radius * 2 / (sx + sy)).coerceIn(0f, maxCornerRadius)
 
     fun applyTo(t: SurfaceControl.Transaction) {
         if (!sc.isValid) return
@@ -41,8 +42,8 @@ data class Transform(
             .setLayer(sc, layer)
             .setAlpha(sc, alpha)
             .setVisibility(sc, visible)
-        t.call("setCornerRadius", sc, localRadius)
-        t.call("setShadowRadius", sc, shadow)
+        t.call("setCornerRadius", sc, if (visible) localRadius else 0f)
+        t.call("setShadowRadius", sc, if (visible) shadow else 0f)
     }
 }
 
@@ -419,7 +420,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             } else if (source?.origin == Origin.FULL) {
                 box.set(source.rect)
                 fullFrame = 1f
-                radius = 0f
+                radius = host.displayRadius
                 decorAlpha = 0f
                 animate(target, 684, .95f, .32f, previous = source.frame, linkage = true)
             } else if (host.config.flyme && !mini && source?.icon == true) {
@@ -621,7 +622,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     // Flyme 1200 px capture: ~60 px on the 960 px client, ~21 px on the 336 px mini.
-    private fun flymeRadius(frame: RectF) = min(frame.width(), frame.height()) / 16f
+    private fun flymeRadius(frame: RectF) = host.flymeCornerRadius(frame)
 
     private fun stableStyle() {
         border = if (mode == Mode.MINI && !host.config.flyme) 1f else 0f
@@ -629,7 +630,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         radius = if (host.config.flyme) {
             if (mode == Mode.PINNED) dp(9).toFloat()
             else flymeRadius(box)
-        } else dp(if (mode == Mode.MINI) 12 else 18).toFloat()
+        } else host.windowRadius(box.width(), mode == Mode.MINI)
         decorAlpha = if (mode == Mode.NORMAL) 1f else 0f
         barFraction = if (landscape) .21f else .32f
     }
@@ -672,6 +673,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         // outside the display. Only the handler uses the small on-screen box.
         val parked = flymeParkedMini
         val frame = if (parked) minimizedMini else visual
+        if (moving && !host.config.flyme && mode != Mode.PINNED) {
+            radius = host.windowRadius(frame.width(), mode == Mode.MINI)
+        }
         if (moving && host.config.flyme && mode != Mode.PINNED) {
             radius = flymeRadius(frame)
             if (mode == Mode.NORMAL && !flymeBarActive) {
@@ -719,6 +723,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 if (parked) flymeRadius(frame) else radius,
                 if (parked) 0f else alpha,
                 visible || exiting,
+                maxCornerRadius = host.displayRadius.takeIf { it > 0f } ?: host.dp(56).toFloat(),
             )
         host.transforms[id] = t
         val transaction = SurfaceControl.Transaction()
@@ -897,12 +902,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     (if (slideOut || slideIn) destinationRadius else mix(initialRadius, destinationRadius, progress))
                         .coerceIn(0f, min(box.width(), box.height()) / 2)
                 }
-                else if (notification) mix(initialRadius, dp(18).toFloat(), size)
-                else if (launch) dp(if (host.config.flyme) 20 else 18) * min(box.width() / to.width(), box.height() / to.height())
+                else if (notification) mix(initialRadius, host.windowRadius(to.width()), size)
+                else if (launch) host.windowRadius(to.width()) * min(box.width() / to.width(), box.height() / to.height())
                 else
                     mix(
                         initialRadius,
-                        if (exiting) 0f else dp(if (host.config.flyme) 20 else if (small) 12 else 18).toFloat(),
+                        if (exiting) 0f else host.windowRadius(to.width(), small),
                         size,
                     )
             barFraction = mix(initialBar, if (landscape) .21f else .32f, size)
