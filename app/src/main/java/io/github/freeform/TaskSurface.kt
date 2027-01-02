@@ -101,8 +101,17 @@ internal fun FloatingTask.surfaceFrame(frame: RectF, parked: Boolean, previous: 
         if (parked) 0f else alpha,
         if (closingNormal) alpha > 0f else visible || exiting,
         host.config.flyme && visiblePin,
-        info.takeIf { host.config.flyme && mode == Mode.NORMAL && !expanding },
+        info.takeIf { mode == Mode.NORMAL && !expanding },
     )
+}
+
+// Both themes submit the task, its caption and any page clip together. Shell
+// can rewrite an unchanged crop while it owns the animation hierarchy.
+internal fun FloatingTask.applyFrame(t: SurfaceControl.Transaction, frame: Transform, previous: Transform? = null) {
+    val transitioning = host.transitionTargets.update(t, frame, closingNormal)
+    frame.applyTo(t, if (closingNormal || transitioning) null else previous)
+    caption.apply(t, frame)
+    if (closingNormal) commitClose(t)
 }
 
 internal val FloatingTask.syncDecor: Boolean

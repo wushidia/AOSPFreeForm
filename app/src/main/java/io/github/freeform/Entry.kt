@@ -198,7 +198,7 @@ class Entry : XposedModule() {
                             val finish = chain.getArg(3) as SurfaceControl.Transaction
                             windows.transitionFrame(task)?.let {
                                 it.applyTo(start)
-                                // Flyme publishes the latest frame on transition finish.
+                                // NORMAL reads the latest frame on transition finish.
                                 if (it.normalTask == null) it.applyTo(finish)
                             }
                             windows.main.post {
@@ -220,8 +220,9 @@ class Entry : XposedModule() {
                     val task = item!!.call("getTaskInfo") as? RunningTaskInfo
                     task != null &&
                         item.call("getMode") == 2 &&
-                        (task.baseIntent.temporaryWindow || windows.config.flyme) &&
-                        windows.accepts(task)
+                        windows.accepts(task) &&
+                        (task.baseIntent.temporaryWindow || windows.config.flyme ||
+                            windows.transitionFrame(task)?.normalTask != null)
                 }
                 if (
                     closingPanel != null &&
@@ -235,8 +236,9 @@ class Entry : XposedModule() {
                                                 translucentActivity == translucentActivity
                                     3 -> {
                                         val revealed = item.call("getTaskInfo") as? RunningTaskInfo
-                                        windows.config.flyme && revealed?.mode == FREEFORM &&
-                                            windows.transforms[revealed.taskId]?.visible == true
+                                        revealed?.mode == FREEFORM && windows.transitionFrame(revealed)?.let {
+                                            it.visible && (windows.config.flyme || it.normalTask != null)
+                                        } == true
                                     }
                                     6 -> item.sameBoundsAndRotation()
                                     else -> false
@@ -249,17 +251,19 @@ class Entry : XposedModule() {
                     val finish = chain.getArg(4)!!
                     val shellThread = Handler(Looper.myLooper()!!)
                     val leash = closingPanel.call("getLeash") as SurfaceControl
-                    val frame = windows.transforms[info.taskId]
-                    val revealed = mutableListOf<Int>()
+                    val frame = windows.transitionFrame(info)
+                    val revealed = mutableListOf<RunningTaskInfo>()
                     for (item in changes) {
                         if (item === closingPanel) continue
                         if (item!!.call("getMode") in listOf(2, 4)) {
                             start.setVisibility(item.call("getLeash") as SurfaceControl, false)
-                        } else if (windows.config.flyme) {
+                        } else {
                             val other = item.call("getTaskInfo") as? RunningTaskInfo ?: continue
                             if (other.mode != FREEFORM) continue
-                            revealed += other.taskId
-                            windows.transforms[other.taskId]?.applyTo(start)
+                            val otherFrame = windows.transitionFrame(other) ?: continue
+                            if (!windows.config.flyme && otherFrame.normalTask == null) continue
+                            revealed += other
+                            otherFrame.applyTo(start)
                         }
                     }
                     // Shell owns removal after a result. Animate from the on-screen geometry,
@@ -270,13 +274,13 @@ class Entry : XposedModule() {
                     fun done() {
                         shellThread.post {
                             // Shell can reset the exposed task to its unscaled bounds on finish.
-                            for (id in revealed) windows.transforms[id]?.applyTo(end)
+                            for (other in revealed) windows.transitionFrame(other)?.applyTo(end)
                             finish.call("onTransitionFinished", null)
                         }
                     }
                     onMain {
                         val task = windows.tasks[info.taskId]
-                        if (task == null || task.exiting || frame?.visible != true) done()
+                        if (task == null || task.token != info.tokenHandle || task.exiting || frame?.visible != true) done()
                         else task.closeFromShell(::done)
                     }
                     return@intercept true
@@ -318,7 +322,7 @@ class Entry : XposedModule() {
                             // resets the crop even though the app bounds did not change.
                             6 ->
                                 changes.size == 1 &&
-                                    windows.transforms[task.taskId]?.visible == true &&
+                                    windows.transitionFrame(task)?.visible == true &&
                                     item.sameBoundsAndRotation()
                             else -> false
                         }
@@ -326,17 +330,20 @@ class Entry : XposedModule() {
                 val info = change.call("getTaskInfo") as RunningTaskInfo
                 val share = info.baseIntent.shareRequest
                 val link = info.baseIntent.isAppLink && change.call("getMode") in listOf(1, 3)
+                // A sibling task already has its own OPEN animation. Letting
+                // desktop unminimize run as well rewrites its crop mid-flight.
                 if (
                     change.call("getMode") != 6 &&
                         !windows.iconLaunch(info) &&
                         info.baseIntent.flags and Intent.FLAG_ACTIVITY_NO_ANIMATION == 0 &&
                         !link &&
-                        !share
+                        !share &&
+                        !windows.siblingLaunch(info, changes)
                 )
                     return@intercept chain.proceed()
                 val closing = mutableListOf<SurfaceControl>()
                 val relays = mutableListOf<SurfaceControl>()
-                val stationary = mutableListOf<Int>()
+                val stationary = mutableListOf<RunningTaskInfo>()
                 for (item in changes) {
                     if (item === change) continue
                     val other = item!!.call("getTaskInfo") as? RunningTaskInfo
@@ -357,8 +364,8 @@ class Entry : XposedModule() {
                     }
                     if (mode == 6 && item.sameBoundsAndRotation()) {
                         if (other?.mode == 1) continue
-                        if (link && other?.mode == FREEFORM && windows.transforms[other.taskId]?.visible == true) {
-                            stationary += other.taskId
+                        if (link && other?.mode == FREEFORM && windows.transitionFrame(other)?.visible == true) {
+                            stationary += other
                             continue
                         }
                     }
@@ -384,8 +391,8 @@ class Entry : XposedModule() {
                     start.setVisibility(it, false)
                 }
                 fun compose(t: SurfaceControl.Transaction) {
-                    for (id in stationary) windows.transforms[id]?.applyTo(t)
-                    val frame = windows.transforms[info.taskId]
+                    for (other in stationary) windows.transitionFrame(other)?.applyTo(t)
+                    val frame = windows.transitionFrame(info)
                     if (frame == null) t.setAlpha(leash, 0f) else frame.applyTo(t)
                 }
                 // The chooser owns a separate dim surface. Remove both in the

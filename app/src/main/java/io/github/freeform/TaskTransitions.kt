@@ -1,10 +1,15 @@
 package io.github.freeform
 
 import android.app.ActivityManager.RunningTaskInfo
+import android.content.Intent
+import android.graphics.Point
+import android.graphics.Rect
+import android.os.Build
 import android.os.IBinder
 import android.view.SurfaceControl
 import android.view.SurfaceControl.Transaction
 import io.github.libxposed.api.XposedModule
+import kotlin.math.roundToInt
 
 internal fun Any.sameBoundsAndRotation() =
     call("getStartAbsBounds") == call("getEndAbsBounds") &&
@@ -12,6 +17,123 @@ internal fun Any.sameBoundsAndRotation() =
 
 internal fun Windows.transitionFrame(task: RunningTaskInfo) =
     transforms[task.taskId]?.takeIf { it.token == task.tokenHandle && it.sc.isValid }
+
+// A singleTask page can open or resume a separate freeform task. Shell may
+// receive OPEN before the new leash, so identify the visible sibling first.
+internal fun Windows.siblingLaunch(task: RunningTaskInfo, changes: List<*>): Boolean {
+    if (changes.size != 1 || changes.first()!!.call("getParent") != null) return false
+    val intent = task.baseIntent
+    if (intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK == 0 || intent.action == Intent.ACTION_MAIN ||
+        intent.temporaryWindow) return false
+    val pkg = (task.baseActivity ?: intent.component)?.packageName ?: return false
+    val current = transitionFrame(task)
+    if (current != null && current.normalTask == null) return false
+    return transforms.values.any { frame ->
+        val other = frame.normalTask ?: return@any false
+        other.taskId != task.taskId && frame.visible && frame.sc.isValid &&
+            (other.topActivity ?: other.baseActivity)?.packageName == pkg
+    }
+}
+
+// Render on main while Shell owns the transition leashes. Finish must stop
+// all writes to those leashes before returning control to Shell.
+internal class TransitionTargets {
+    private val active = mutableListOf<TransitionTarget>()
+
+    @Synchronized fun begin(targets: List<TransitionTarget>) {
+        active.addAll(targets)
+    }
+
+    @Synchronized fun end(targets: List<TransitionTarget>) {
+        active.removeAll(targets)
+    }
+
+    @Synchronized fun clear() = active.clear()
+
+    @Synchronized fun update(t: Transaction, frame: Transform, closing: Boolean): Boolean {
+        if (active.isEmpty()) return false
+        var full = false
+        for (target in active) if (target.token == frame.token) {
+            if (frame.normalTask != null) full = true
+            target.update(t, frame, closing)
+        }
+        return full
+    }
+}
+
+// Shell owns both leashes. A transition containing only activities is rooted
+// inside the task. If the task participates, its parent uses display coordinates.
+internal class TransitionTarget(
+    val id: Int,
+    val token: Any,
+    private val task: SurfaceControl?,
+) {
+    private var root: SurfaceControl? = null
+    private var offset: Point? = null
+    private var closed = false
+
+    fun attach(surface: SurfaceControl, position: Point?, start: Transaction, frame: Transform) {
+        root = surface
+        offset = position
+        clip(start, frame)
+    }
+
+    fun update(t: Transaction, frame: Transform, closing: Boolean) {
+        if (closing && !frame.visible) {
+            closed = true
+            root?.let { if (it.isValid) t.setVisibility(it, false) }
+        }
+        clip(t, frame)
+    }
+
+    // setupStartState may have queued show() long before this task closed.
+    // A reopened window has its own current frame, even for the same token.
+    fun finish(t: Transaction, frame: Transform?) {
+        if (frame?.token == token) frame.applyTo(t)
+        else if (closed && frame == null && task != null && task.isValid) t.setVisibility(task, false)
+    }
+
+    private fun clip(t: Transaction, frame: Transform) {
+        val surface = root ?: return
+        if (!surface.isValid) return
+        val offset = offset
+        if (offset == null) {
+            t.setCrop(surface, frame.crop)
+            t.call("setCornerRadius", surface, frame.localRadius)
+        } else {
+            val x = frame.x - offset.x
+            val y = frame.y - offset.y
+            val bounds = Rect(
+                (x + frame.crop.left * frame.sx).roundToInt(),
+                (y + frame.crop.top * frame.sy).roundToInt(),
+                (x + frame.crop.right * frame.sx).roundToInt(),
+                (y + frame.crop.bottom * frame.sy).roundToInt(),
+            )
+            t.setCrop(surface, bounds)
+            t.call("setCornerRadius", surface, frame.radius)
+        }
+    }
+}
+
+// Activity-only OPEN/CLOSE has no TaskInfo. Android 16 has no activity task
+// id either. Only accept an unambiguous component and parent-bounds match.
+private fun Windows.pageFrame(changes: List<*>): Transform? {
+    if (changes.isEmpty()) return null
+    if (Build.VERSION.SDK_INT >= 37) {
+        fun taskId(change: Any?) = change!!.call("getActivityTransitionInfo")?.call("getTaskId") as? Int
+        val id = taskId(changes.first()) ?: return null
+        return transforms[id]?.takeIf { changes.all { taskId(it) == id } }
+    }
+    val pages = changes.map { it!!.call("getActivityComponent") ?: return null }
+    val bounds = changes.first()!!.call("getEndAbsBounds") as Rect
+    if (bounds.isEmpty || changes.any { it!!.call("getEndAbsBounds") != bounds }) return null
+    return transforms.values.singleOrNull { frame ->
+        val info = frame.normalTask ?: return@singleOrNull false
+        if (!frame.visible || pages.none { it == info.topActivity || it == info.baseActivity }) return@singleOrNull false
+        val window = info.field("configuration")!!.field("windowConfiguration")!!
+        window.call("getBounds") == bounds
+    }
+}
 
 // Shell owns both transactions. Only read the published task frames from this
 // thread. A merged child keeps its own finish transaction until the parent ends.
@@ -25,7 +147,7 @@ internal fun XposedModule.installTaskTransitions(loader: ClassLoader, windows: W
             method.parameterTypes.getOrNull(1) != Transaction::class.java) continue
         hook(method).intercept { chain ->
             val result = chain.proceed()
-            if (windows.config.enabled && windows.config.flyme)
+            if (windows.config.enabled)
                 windows.restoreTaskStart(chain.getArg(0)!!, chain.getArg(1) as Transaction)
             result
         }
@@ -46,7 +168,7 @@ internal fun XposedModule.installTaskTransitions(loader: ClassLoader, windows: W
         "onTransitionMerged", "onTransitionFinished" -> hook(method).intercept { chain ->
             val result = chain.proceed()
             val frames = finishes.remove(chain.getArg(0) as IBinder)
-            if (method.name == "onTransitionMerged" && windows.config.flyme) {
+            if (method.name == "onTransitionMerged") {
                 if (frames != null) {
                     val parent = chain.getArg(1) as IBinder
                     finishes.getOrPut(parent) { mutableListOf() }.addAll(frames)
@@ -71,7 +193,7 @@ private fun Windows.restoreTaskStart(info: Any, start: Transaction) {
         if (frame == null) {
             // Keep the unscaled starting window hidden until main publishes
             // the first frame, including when Shell merges this OPEN.
-            if ((mode == 1 || mode == 3) && iconLaunch(task)) {
+            if ((mode == 1 || mode == 3) && (iconLaunch(task) || siblingLaunch(task, changes))) {
                 val leash = change.call("getLeash") as SurfaceControl
                 if (leash.isValid) start.setAlpha(leash, 0f)
             }
@@ -90,26 +212,25 @@ private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Tran
     if (type == 1021 && transforms.isNotEmpty()) main.post { recents.warm() }
     val changes = info.call("getChanges") as List<*>
     // WM can reassign root layers even for a page handoff or an empty TO_FRONT.
-    val flyme = config.enabled && config.flyme && type in 0..6 &&
+    val managed = config.enabled && type in 0..6 &&
         (info.call("getRootCount") == 0 || info.call("findRootIndex", 0) != -1)
-    val pins = if (flyme && transforms.isNotEmpty())
+    val pins = if (managed && config.flyme && transforms.isNotEmpty())
         transforms.entries.mapNotNullTo(mutableSetOf()) { [id, frame] -> if (frame.flymePin) id else null }
     else null
-    var participants: MutableMap<Int, Any>? = null
+    val participants = mutableListOf<TransitionTarget>()
     var rootOwner: Transform? = null
+    var hasTask = false
     for (change in changes) {
         val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
+        hasTask = true
         val mode = change.call("getMode") as Int
-        if (!pins.isNullOrEmpty()) {
-            // A stationary Pin can itself parent two changing activities.
-            if (mode == 6 && accepts(task) && change.sameBoundsAndRotation() && change.ownsAnimationRoot(changes)) {
-                rootOwner = transitionFrame(task)?.takeIf { it.visible }
-            } else pins.remove(task.taskId)
-        }
+        // A stationary task can itself parent two changing activities.
+        if (managed && mode == 6 && accepts(task) && change.sameBoundsAndRotation() && change.ownsAnimationRoot(changes)) {
+            rootOwner = transitionFrame(task)?.takeIf { it.visible }
+        } else pins?.remove(task.taskId)
         if (task.mode != FREEFORM) continue
-        if (flyme && (mode == 1 || mode == 3 || mode == 6) && task.standard) {
-            if (participants == null) participants = mutableMapOf()
-            participants[task.taskId] = task.tokenHandle
+        if (managed && (mode == 1 || mode == 3 || mode == 6) && task.standard) {
+            participants += TransitionTarget(task.taskId, task.tokenHandle, change.call("getLeash") as SurfaceControl)
         }
         main.post { transition(task, mode == 1 || mode == 3) }
     }
@@ -117,22 +238,35 @@ private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Tran
     if (type in 1021..1022) {
         return { for (frame in transforms.values) if (frame.visible) frame.applyTo(finish) }
     }
-    if (!pins.isNullOrEmpty()) {
-        if (rootOwner != null && info.call("getRootCount") == 1) {
-            val root = info.call("getRoot", 0)!!.call("getLeash") as SurfaceControl
-            if (root.isValid) start.setLayer(root, rootOwner.layer)
-        }
-        applyFlymePinLayers(start, pins)
-    }
-    if (participants == null && pins.isNullOrEmpty()) return null
-    // The onTaskChanging frame can predate a drag or leash replacement. Leave
-    // closing and fullscreen tasks to WM, and reject recycled task IDs.
-    return {
-        if (config.flyme) {
-            participants?.forEach { [id, token] ->
-                val frame = transforms[id]
-                if (frame?.token == token) frame.applyTo(finish)
+    if (managed && transforms.isNotEmpty() && info.call("getRootCount") == 1) {
+        if (!hasTask && transforms.values.any { it.normalTask != null }) {
+            val frame = pageFrame(changes)
+            if (frame?.normalTask != null && frame.visible && frame.sc.isValid) {
+                rootOwner = frame
+                participants += TransitionTarget(frame.normalTask.taskId, frame.token, null)
+                start.setCrop(frame.sc, frame.crop)
             }
+        }
+        val owner = rootOwner
+        if (owner != null) {
+            val root = info.call("getRoot", 0)!!
+            val surface = root.call("getLeash") as SurfaceControl
+            if (hasTask && surface.isValid && !pins.isNullOrEmpty()) start.setLayer(surface, owner.layer)
+            if (owner.normalTask != null && surface.isValid && (!hasTask || changes.size > 1)) {
+                val offset = if (hasTask) root.call("getOffset") as Point else null
+                participants.singleOrNull()?.attach(surface, offset, start, owner)
+            }
+        }
+    }
+    if (!pins.isNullOrEmpty()) applyFlymePinLayers(start, pins)
+    if (participants.isEmpty() && pins.isNullOrEmpty()) return null
+    transitionTargets.begin(participants)
+    // A drag, close or leash replacement can invalidate the frame that was
+    // current at onTaskChanging. Resolve each participant again at finish.
+    return {
+        transitionTargets.end(participants)
+        if (config.enabled) {
+            for (target in participants) target.finish(finish, transforms[target.id])
             if (!pins.isNullOrEmpty()) applyFlymePinLayers(finish, pins)
         }
     }

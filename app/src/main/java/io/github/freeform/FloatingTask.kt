@@ -140,7 +140,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     var exiting = false
     private var removing = false
-    internal val closingNormal get() = host.config.flyme && mode == Mode.NORMAL && exiting && !expanding
+    internal val closingNormal get() = mode == Mode.NORMAL && exiting && !expanding
     private var closeFinish: (() -> Unit)? = null
     var moving = false
     var alpha = 1f
@@ -595,7 +595,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
 
     fun themeChanged() {
-        if (shellFullscreen || closingNormal) return
+        if (shellFullscreen || exiting) return
         host.flymeSurface.forget(this)
         host.main.removeCallbacks(showTip)
         host.main.removeCallbacks(hideTip)
@@ -674,8 +674,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             host.flymeSurface.submit(this, motionFrame)
         } else {
             val transaction = SurfaceControl.Transaction()
-            frame.applyTo(transaction)
-            caption.apply(transaction, frame)
+            applyFrame(transaction, frame)
             transaction.submit(host, syncDecor, false)
             host.decor.changed()
         }
@@ -803,7 +802,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 }
             // The last NORMAL frame still belongs to ViewRoot. Defer both
             // move-to-back and Shell's finish until its hidden frame commits.
-            if (end && move == FlymeMove.CLOSE && closingNormal && leash.isValid) {
+            if (end && kind == TaskChange.CLOSE && closingNormal && leash.isValid) {
                 alpha = 0f
                 closeFinish = ::finish
             }
@@ -1054,7 +1053,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun restore(previous: Boolean = false, wheelRight: Boolean? = null) {
-        if (shellFullscreen || host.config.flyme && exiting) return
+        if (shellFullscreen || closingNormal || host.config.flyme && exiting) return
         if (mode == Mode.MINI && host.recents.leaveOverview(id)) return
         if (previous && flymeParkedMini) {
             beginMiniPull()
@@ -1225,8 +1224,15 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         done()
     }
 
-    fun closeFromShell(done: () -> Unit) {
+    private fun beginExit(close: Boolean) {
+        // Hyper's IME adjustment is part of the visible frame. Freeze it
+        // before losing focus so closing starts at the last drawn position.
+        if (close && !host.config.flyme && mode == Mode.NORMAL) box.set(visual)
         exiting = true
+    }
+
+    fun closeFromShell(done: () -> Unit) {
+        beginExit(true)
         removing = true
         val end = RectF(box).apply { if (!host.config.flyme) inset(width() * .2f, height() * .2f) }
         animate(end, 300, .95f, .34f, kind = TaskChange.CLOSE, transitionFinish = done)
@@ -1263,7 +1269,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val flymeClose = close && host.config.flyme
         val removeTask = flymeClose && host.config.flymeRemoveOnClose
         if (close && visible && !temporary && !removeTask) host.recents.background(this)
-        exiting = true
+        beginExit(close)
         val target =
             end
                 ?: if (close) RectF(box).apply { if (!host.config.flyme) inset(width() * .2f, height() * .2f) }
@@ -1293,8 +1299,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 return@finish
             }
             host.transforms.remove(id)
-            val normalClose = mode == Mode.NORMAL
-            if (flymeClose && leash.isValid && (normalClose || host.tasks.values.any { it.dimsBackground })) {
+            val restorePins = flymeClose && mode == Mode.NORMAL
+            val syncOrder = close && mode == Mode.NORMAL || flymeClose && host.tasks.values.any { it.dimsBackground }
+            if (syncOrder && leash.isValid) {
                 // Even the last NORMAL can expose a fullscreen frame. Keep the
                 // cropped task hidden until WM commits its new parent and order.
                 val outgoing = leash.copyForTask()
@@ -1304,7 +1311,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                             val current = host.transforms[id]
                             if (current?.token == token) current.applyTo(it)
                             else if (outgoing.isValid) resetSurface(it, outgoing)
-                            if (normalClose) host.applyFlymePinLayers(it)
+                            if (restorePins) host.applyFlymePinLayers(it)
                             it.apply()
                         }
                     } finally {

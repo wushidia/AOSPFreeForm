@@ -63,6 +63,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     val iconLaunches: ConcurrentHashMap.KeySetView<Int?, Boolean?> = ConcurrentHashMap.newKeySet<Int>()
     val transforms = ConcurrentHashMap<Int, Transform>()
+    internal val transitionTargets = TransitionTargets()
     val notifications = Notifications(this)
     val sidebar = Sidebar(this)
     var catalog = LauncherCatalog(app)
@@ -283,6 +284,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             if (before.theme != config.theme) {
                 flymePicker?.exit(close = true, animated = false)
                 decor.detach()
+                transitionTargets.clear()
                 flymeSurface.release()
                 tasks.values.forEach { if (!it.isFlymePicker) it.themeChanged() }
                 if (active() && tasks.isNotEmpty()) decor.attach()
@@ -478,6 +480,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         decor.detach()
         tasks.values.filter { it.shellFullscreen }.forEach { it.dispose() }
         val saved = ArrayList(tasks.values.toList().map { it.save() })
+        transitionTargets.clear()
         flymeSurface.release()
         // The next module instance owns the saved leashes from here on.
         transforms.clear()
