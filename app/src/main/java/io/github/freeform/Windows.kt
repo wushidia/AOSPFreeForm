@@ -546,8 +546,17 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         Log.i(TAG, "task $id appeared ${task.mode} ${task.box}")
     }
 
-    fun removed(id: Int) {
+    fun removed(id: Int, checkAlive: Boolean = false) {
         val task = tasks[id] ?: return
+        if (checkAlive) {
+            val live = recentTasks().firstOrNull { it.taskId == id && it.tokenHandle == task.token }
+            if (live != null && live.mode == FREEFORM &&
+                ((live.isRunning && live.numActivities > 0) || task.info.baseIntent.temporaryWindow)
+            ) {
+                Log.i(TAG, "ignored premature removal for live task $id (running=${live.isRunning} activities=${live.numActivities})")
+                return
+            }
+        }
         task.dismissRemoved()
     }
 

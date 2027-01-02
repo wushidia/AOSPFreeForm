@@ -123,14 +123,6 @@ class Entry : XposedModule() {
         // Clear All / swipe-dismiss removes tasks from RecentTasks immediately,
         // while slow processes may take up to 10s (destroyTimeout) before firing
         // onTaskVanished. Drop their bubbles/overlays as soon as removal begins.
-        val taskRemovedHook: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
-            if (chain.thisObject?.javaClass == stack) {
-                val arg = chain.getArg(0)
-                val id = if (arg is RunningTaskInfo) arg.taskId else arg as Int
-                windows.main.post { windows.removed(id) }
-            }
-            chain.proceed()
-        }
         val hookedRemoved = mutableSetOf<String>()
         fun hookRemovalMethods(cls: Class<*>?) {
             cls?.declaredMethods?.filter {
@@ -139,7 +131,16 @@ class Entry : XposedModule() {
                         (it.parameterTypes[0] == RunningTaskInfo::class.java || it.parameterTypes[0] == Int::class.javaPrimitiveType))
             }?.forEach { m ->
                 val sig = "${m.name}(${m.parameterTypes.joinToString(",") { it.name }})"
-                if (hookedRemoved.add(sig)) hook(m).intercept(taskRemovedHook)
+                if (!hookedRemoved.add(sig)) return@forEach
+                val checkAlive = m.name == "onTaskRemovalStarted"
+                hook(m).intercept { chain ->
+                    if (chain.thisObject?.javaClass == stack) {
+                        val arg = chain.getArg(0)
+                        val id = if (arg is RunningTaskInfo) arg.taskId else arg as Int
+                        windows.main.post { windows.removed(id, checkAlive) }
+                    }
+                    chain.proceed()
+                }
             }
         }
         hookRemovalMethods(stack)
