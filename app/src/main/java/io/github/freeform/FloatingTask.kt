@@ -161,7 +161,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     internal var shellFullscreen = false
         private set
 
-    var exiting = false
+    @Volatile var exiting = false
+    @Volatile internal var closing = false
     private var removing = false
     var moving = false
     var alpha = 1f
@@ -1469,6 +1470,17 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         t.call("setCornerRadius", surface, 0f)
         t.call("setShadowRadius", surface, 0f)
         if (mode == Mode.PINNED) t.setVisibility(surface, true)
+    }
+
+    fun dismissRemoved() {
+        closing = true
+        if (exiting || shellFullscreen) return
+        exiting = true
+        removing = true
+        if (leash.isValid) SurfaceControl.Transaction().use {
+            it.setVisibility(leash, false).setAlpha(leash, 0f).apply()
+        }
+        dispose()
     }
 
     fun dispose(restoreSurface: Boolean = true) {

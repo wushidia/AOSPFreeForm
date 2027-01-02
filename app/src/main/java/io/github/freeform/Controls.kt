@@ -295,7 +295,7 @@ class Controls(val host: Windows) : View(host.app) {
         }
         val frontToBack = host.tasks.values.toList().asReversed()
         for (t in frontToBack) {
-            if (!t.visible && t.mode != Mode.PINNED && !t.exiting && t.cover == 0f) continue
+            if (t.closing || (!t.visible && t.mode != Mode.PINNED && !t.exiting && t.cover == 0f)) continue
             val b = t.visual
             c.save()
             for (other in frontToBack) {
