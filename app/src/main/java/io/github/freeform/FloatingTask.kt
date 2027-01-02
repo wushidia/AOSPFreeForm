@@ -268,6 +268,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         private set
     internal var flymeBarActive = false
         private set
+    internal val flymeBarToPin get() = flymeBarActive && mode == Mode.MINI
     var flymeBarScale = 1f
         private set
     var snapshotAlpha = 0f
@@ -321,11 +322,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     internal val visiblePin
         get() = mode == Mode.MINI && visible && !exiting && leash.isValid
 
-    // FlymeTaskDisplayArea orders Pin above Mini. Focus only raises a task
-    // within its own group, even when Shell reapplies a cached Transform.
+    // FlymeMiniWindowControllerImpl.getAnimationLeashParent uses the old
+    // window mode. Keep the shrinking task below existing Pins until landing.
     internal val layer: Int
         get() {
-            val base = if (host.config.flyme && mode == Mode.MINI) 10_000 else 200
+            val shrinking = flymeBarToPin && animatingFrame
+            val base = if (host.config.flyme && mode == Mode.MINI && !shrinking) 10_000 else 200
             return base + host.tasks.keys.indexOf(id) * 10
         }
 
@@ -745,6 +747,10 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         t.applyTo(transaction)
         caption.apply(transaction, t)
         if (flymeOpening && dimsBackground) host.decor.dim.onOpening(this, transaction)
+        if (flymeBarToPin) {
+            host.decor.dim.onBarToPin(this, transaction)
+            host.decor.handles.onPinLayerChanged(transaction)
+        }
         if (host.config.flyme && exiting && !expanding) host.decor.dim.onClosing(this, transaction)
         if (host.config.flyme && mode == Mode.PINNED) host.decor.handles.onPinned(leash, transaction)
         val highRate = host.config.flyme && animatingFrame
@@ -760,7 +766,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     private fun submit(transaction: SurfaceControl.Transaction, highRate: Boolean) {
         // Keep the control bar and the edge handler on the same frame as the task.
-        val syncDecor = host.config.flyme && (decorAlpha > 0f || flymeHandle != null) ||
+        val syncDecor = host.config.flyme && (decorAlpha > 0f || flymeHandle != null || flymeBarToPin) ||
             snapshot != null || notificationOpening || host.recents.reveal(id) != 1f
         if (!syncDecor || host.decor.rootSurfaceControl?.applyTransactionOnDraw(transaction) != true) {
             if (highRate) transaction.matchAnimationFrame()
@@ -820,12 +826,13 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     ) {
         val initialFull = fullFrame
         val beginAlpha = if (cover == 1f && !pinning) 0f else alpha
+        val barToPin = toMini && moving && flymeBarActive
         cancel()
         shellFinish = transitionFinish
         opening = launch
         notificationOpening = notification
         pinningNow = pinning
-        flymeBarActive = barReturn
+        flymeBarActive = barReturn || barToPin
         snapshot = previous
         val to = RectF(target)
         settleTarget.set(to)
@@ -879,13 +886,15 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 pinningNow = false
                 flymeHandle = null
                 flymeExitBar = null
+                flymeBarActive = false
                 finishTransition()
                 done()
             },
         ) { s, end ->
             if (end) {
+                // The landing frame joins the Pin layer but still submits with
+                // Controls, so it cannot overtake the last on-draw transaction.
                 settleTarget.setEmpty()
-                flymeBarActive = false
                 opening = false
                 notificationOpening = false
                 notificationIcon = null
@@ -911,7 +920,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 )
             border = mix(initialBorder, if (small && !host.config.flyme) 1f else 0f, size)
             radius =
-                if (host.config.flyme) {
+                if (barToPin) flymeRadius(box)
+                else if (host.config.flyme) {
                     val destinationRadius = when {
                         mode == Mode.PINNED -> dp(9).toFloat()
                         else -> flymeRadius(to)
@@ -1151,7 +1161,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         change(token) {
             focus(false)
             top(true)
-            if (!overview) order(true)
+            // The bar already raised this NORMAL on DOWN. A second reorder
+            // after clearing focus would put it above the other Pins on UP.
+            if (!overview && !flymeBarToPin) order(true)
         }
         if (!overview) releaseFocus()
         val target = miniBox(right, top)

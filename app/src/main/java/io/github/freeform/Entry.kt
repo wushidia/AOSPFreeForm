@@ -427,38 +427,38 @@ class Entry : XposedModule() {
                         if (type == 1021 && windows.transforms.isNotEmpty())
                             windows.main.post { windows.recents.warm() }
                     }
-                    // A cold OPEN can finish before onTaskAppeared. Like Flyme's
-                    // onShellTransitionReady, preserve the layers in both transactions.
                     val changes = info.call("getChanges") as List<*>
-                    val singleChange = type == 6 && changes.size == 1
-                    val keepPins = windows.config.flyme && (type in 1..4 || singleChange)
-                    val pins = if (keepPins && windows.transforms.isNotEmpty())
+                    // WM reassigns the display's root layers even for an activity
+                    // handoff or an empty TO_FRONT following a cold launch.
+                    val keepPins = windows.config.enabled && windows.config.flyme && type in 0..6 &&
+                        windows.transforms.isNotEmpty() &&
+                        (info.call("getRootCount") == 0 || info.call("findRootIndex", 0) != -1)
+                    val pins = if (keepPins)
                         windows.transforms.entries.mapNotNullTo(mutableSetOf()) { (id, frame) ->
                             if (frame.flymePin) id else null
                         } else null
-                    var freeformChange = false
-                    var normal: Transform? = null
+                    var rootOwner: Transform? = null
                     for (change in changes) {
                         val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
-                        pins?.remove(task.taskId)
-                        if (task.mode != FREEFORM) continue
                         val mode = change.call("getMode") as Int
-                        if (type in 1..4 && mode in 1..4) freeformChange = true
-                        if (singleChange && mode == 6 && !pins.isNullOrEmpty() &&
-                            change.call("getParent") == null && change.sameBoundsAndRotation()) {
-                            normal = windows.transforms[task.taskId]?.takeIf {
-                                it.visible && !it.flymePin && it.sc.isValid
+                        if (!pins.isNullOrEmpty()) {
+                            // A Pin can itself be the stationary parent of two changing pages.
+                            // A task actually moving or changing mode belongs to its animator.
+                            if (mode == 6 && windows.accepts(task) && change.sameBoundsAndRotation() &&
+                                change.ownsAnimationRoot(changes)) {
+                                rootOwner = windows.transforms[task.taskId]?.takeIf { it.visible && it.sc.isValid }
+                            } else {
+                                pins.remove(task.taskId)
                             }
                         }
+                        if (task.mode != FREEFORM) continue
                         windows.main.post { windows.transition(task, mode == 1 || mode == 3) }
                     }
-                    if ((freeformChange || normal != null) && !pins.isNullOrEmpty()) {
+                    if (!pins.isNullOrEmpty()) {
                         val start = chain.getArg(2) as SurfaceControl.Transaction
-                        // A post-launch orientation request can reparent a stationary
-                        // NORMAL. Its temporary root determines the order against Pin.
-                        if (normal != null && info.call("getRootCount") == 1) {
+                        if (rootOwner != null && info.call("getRootCount") == 1) {
                             val root = info.call("getRoot", 0)!!.call("getLeash") as SurfaceControl
-                            if (root.isValid) start.setLayer(root, normal.layer)
+                            if (root.isValid) start.setLayer(root, rootOwner.layer)
                         }
                         windows.applyFlymePinLayers(start, pins)
                         val finish = chain.getArg(3) as SurfaceControl.Transaction
@@ -590,6 +590,7 @@ class Entry : XposedModule() {
         installSplitTasks(prefs)
         installTemporaryWindows(prefs)
         installWindowBars(loader, prefs)
+        installFlymeTaskLayers(loader, prefs)
         installMiniLifecycle(loader, prefs)
         installFlymeCornerInput(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")

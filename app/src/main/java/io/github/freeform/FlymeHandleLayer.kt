@@ -169,6 +169,10 @@ internal class FlymeHandleLayer(private val host: Windows) {
         if (anchor === leash) update(t)
     }
 
+    fun onPinLayerChanged(t: Transaction) {
+        if (layer != null && anchor !== host.lowestFlymePin(includeExiting = true)?.leash) update(t)
+    }
+
     fun update(taskFrame: Transaction? = null) {
         val tasks = host.tasks.values
         if (tasks.none { it.handleBounds != null }) return release()
@@ -176,11 +180,7 @@ internal class FlymeHandleLayer(private val host: Windows) {
         val parent = layer ?: return
         fun transaction() = pending ?: Transaction().also { pending = it }
 
-        // MINI layers retain their relative insertion order, including the one
-        // being pulled out of its own handler.
-        val next = tasks.firstOrNull {
-            it.mode == Mode.MINI && (it.visible || it.exiting) && it.leash.isValid
-        }?.leash
+        val next = host.lowestFlymePin(includeExiting = true)?.leash
         if (pending != null || anchor !== next) {
             if (next != null) transaction().call("setRelativeLayer", parent, next, -1)
             else transaction().setLayer(parent, -1)

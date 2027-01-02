@@ -618,6 +618,11 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     internal fun topFlymeNormal() = tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
 
+    // A Pin settling from the bar can be last in task order but first in Z.
+    internal fun lowestFlymePin(includeExiting: Boolean = false) = tasks.values.asSequence()
+        .filter { it.visiblePin || includeExiting && it.mode == Mode.MINI && it.exiting && it.leash.isValid }
+        .minByOrNull { it.layer }
+
     // Shell and the organizer callback run off the UI thread. Only restore
     // the Z order, leaving ongoing Pin gestures in control of their bounds.
     internal fun applyFlymePinLayers(t: SurfaceControl.Transaction, ids: Set<Int> = transforms.keys) {

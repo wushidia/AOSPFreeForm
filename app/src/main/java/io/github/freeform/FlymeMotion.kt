@@ -64,7 +64,9 @@ internal enum class FlymeMove(val millis: Long) {
         }
         val dx = when (this) {
             PIN -> mode.at(s, .42f)
-            MOVE_PIN -> pinX.at(s, .42f)
+            // FlymeWindowControllerUtils uses the X overshoot only at equal
+            // scale. A deep drag can leave the window smaller than its Pin.
+            MOVE_PIN -> if (from.width() == to.width()) pinX.at(s, .42f) else mode.at(s, .42f)
             RESTORE -> ease.at(s, .30f)
             else -> size
         }
@@ -103,7 +105,7 @@ internal enum class FlymeMove(val millis: Long) {
 
         private fun fadeCurve(t: Float) = ((1 - kotlin.math.cos(Math.PI * t.coerceIn(0f, 1f))) / 2).toFloat()
         fun opacity(s: Float, opening: Boolean) = alpha.at(s, if (opening) OPEN_ALPHA_SECONDS else .13f)
-        fun pin(from: RectF, to: RectF) = if (from.width() > to.width() + 1f) PIN else MOVE_PIN
+        fun pin(from: RectF, to: RectF) = if (from.width() > to.width()) PIN else MOVE_PIN
     }
 }
 

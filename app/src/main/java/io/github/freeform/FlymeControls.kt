@@ -132,7 +132,7 @@ class FlymeControls(private val host: Windows) {
         // The moving Pin and its incoming handler can both be on screen.
         // Every visible Pin is above the shared handler layer, regardless of task order.
         var normal: FloatingTask? = null
-        for (t in host.tasks.values.toList().asReversed()) {
+        for (t in host.tasks.values.sortedByDescending { it.layer }) {
             if (t.exiting) continue
             when (t.mode) {
                 Mode.NORMAL -> if (normal == null && t.visible) normal = t
@@ -180,8 +180,17 @@ class FlymeControls(private val host: Windows) {
                     t.cover, pen, host)
             }
             val barFrame = t.flymeExitBar ?: b
+            val followPin = t.flymeBarToPin && !barFrame.isEmpty
+            val bottom = if (followPin) b.bottom else barFrame.bottom
             if ((t.flymeExitBar != null || t.mode == Mode.NORMAL && !t.expanding) &&
-                t.decorAlpha > 0 && (host.ime == 0 || barFrame.bottom < host.ime)) {
+                t.decorAlpha > 0 && (host.ime == 0 || bottom < host.ime)) {
+                // HandlerWindowState.postWindowToLeash keeps the release geometry
+                // local to the animation. Apply that transform to the bar as well.
+                if (followPin) {
+                    c.translate(b.left, b.top)
+                    c.scale(b.width() / barFrame.width(), b.height() / barFrame.height())
+                    c.translate(-barFrame.left, -barFrame.top)
+                }
                 val a = (255 * t.decorAlpha * t.alpha).toInt().coerceIn(0, 255)
                 pen.color = Color.WHITE
                 pen.alpha = a
@@ -190,7 +199,9 @@ class FlymeControls(private val host: Windows) {
                 val half = (barPx(96) * scale).roundToInt() * .5f * t.flymeBarScale
                 val radius = (barPx(3) * scale).roundToInt() * .5f
                 val thick = radius * t.flymeBarScale
-                val offset = ((barPx(10) * scale).roundToInt() + radius) * (2 - t.flymeBarScale)
+                val margin = (barPx(10) * scale).roundToInt() + radius
+                val offset = if (followPin) mix(barPx(46) * .5f, margin, t.flymeBarScale)
+                    else margin * (2 - t.flymeBarScale)
                 val x = if (host.wideScreen) t.controlX(barFrame, offset) else barFrame.centerX()
                 val y = if (host.wideScreen) barFrame.centerY() else barFrame.bottom + offset
                 val rx = if (host.wideScreen) thick else half

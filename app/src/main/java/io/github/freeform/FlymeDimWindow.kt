@@ -136,6 +136,14 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         if (host.topFlymeNormal() === owner) update(owner, frame)
     }
 
+    // Hand off the dim and input with the first shrinking frame, while the
+    // departing NORMAL still draws below every previously settled Pin.
+    fun onBarToPin(owner: FloatingTask, frame: Transaction) {
+        if (task !== owner) return
+        host.applyFlymePinLayers(frame)
+        update(host.topFlymeNormal(), frame)
+    }
+
     // Move the existing shade with the first closing frame. Its brightness and
     // input surface stay unchanged until the last normal window goes away.
     fun onClosing(owner: FloatingTask, frame: Transaction) {
@@ -176,7 +184,7 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         }
         // Controls and the wheel are overlays above every task. While only
         // Pins remain, put the shade below the lowest Pin and its handles (-1).
-        val pin = if (normal == null && active) host.tasks.values.firstOrNull { it.visiblePin } else null
+        val pin = if (normal == null && active) host.lowestFlymePin() else null
         val next = normal ?: pin?.leash ?: wheelSurface?.takeIf { it.isValid }
         val resize = bounds != host.screen
         // Prepare the hidden input surface while the launcher is up.
