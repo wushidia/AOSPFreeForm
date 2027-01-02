@@ -512,6 +512,19 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             clamp(normal)
         } else updateHyperBounds(rotated)
         configure()
+        if (rotated && mode == Mode.MINI) {
+            val target = destination()
+            val start = RectF(target).apply {
+                inset(width() * .07f, height() * .07f)
+            }
+            box.set(start)
+            alpha = 0f
+            border = 0f
+            radius = dp(12).toFloat()
+            render()
+            animate(target, 280, .92f, .28f)
+            return
+        }
         animate(destination(), 453, pinning = mode == Mode.PINNED)
     }
 
@@ -1297,14 +1310,20 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (host.tasks[id] !== this) return done()
         shellFinish = done
         val move = animation.move
-        val initialDecor = decorAlpha
-        val initialBorder = border
+        val initialDecor = if (animation.rotating) 0f else decorAlpha
+        val initialBorder = if (animation.rotating) 0f else border
+        if (animation.rotating) {
+            border = 0f
+            decorAlpha = 0f
+            host.decor.invalidate()
+        }
         settleTarget.set(animation.target)
         motion.play(move?.millis ?: 620, ::dispose) { s, end ->
             val size = if (end) 1f else move?.scale(s) ?: spring(s, .95f, .38f).coerceAtMost(1f)
             // Flyme finishes translation and radius together, at 250 ms for MINI.
             val position = if (end) 1f else move?.radiusProgress(s, size) ?: spring(s, .85f, .55f)
-            val frame = animation.frame(box, size, position)
+            val transaction = SurfaceControl.Transaction()
+            val frame = animation.applyFrame(transaction, box, size, position)
             radius = frame.radius
             if (move == null) {
                 border = initialBorder * (1f - size)
@@ -1312,8 +1331,6 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             } else {
                 fadeFlymeBar(initialDecor, s, end)
             }
-            val transaction = SurfaceControl.Transaction()
-            frame.applyTo(transaction)
             submit(transaction, move != null)
         }
     }
