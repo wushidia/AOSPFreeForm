@@ -19,6 +19,7 @@ private data class Target(val task: FloatingTask, val hit: Hit, val rect: RectF)
 
 class Controls(val host: Windows) : View(host.app) {
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val clipPath = Path()
     private val targets = mutableListOf<Target>()
     private val region = Region()
     private var touched: Target? = null
@@ -135,10 +136,11 @@ class Controls(val host: Windows) : View(host.app) {
         changed()
     }
 
-    // A drag already owns this pointer stream. Relayout for the final hit
-    // region on release, not on every sample of the same drag.
+    // Avoid requestLayout and hit-region IPC while a drag owns the pointer stream;
+    // during post-release settle springs keep targets/region synced so grabbing
+    // another mini-window never hits the previous window's stale rect.
     fun frameChanged(task: FloatingTask) {
-        if (host.config.flyme && (task.moving || (task.animatingExit && !flyme.hasTargets(task)))) {
+        if (task.moving || (host.config.flyme && task.animatingExit && !flyme.hasTargets(task))) {
             updateFrameRate()
             invalidate()
         } else changed()
@@ -300,7 +302,13 @@ class Controls(val host: Windows) : View(host.app) {
             c.save()
             for (other in frontToBack) {
                 if (other === t) break
-                if (other.visible || other.mode == Mode.PINNED) c.clipOutRect(other.visual)
+                if (other.visible || other.mode == Mode.PINNED) {
+                    val ob = other.visual
+                    val or = other.radius.coerceIn(0f, min(ob.width(), ob.height()) / 2f)
+                    clipPath.rewind()
+                    clipPath.addRoundRect(ob, or, or, Path.Direction.CW)
+                    c.clipOutPath(clipPath)
+                }
             }
             t.snapshot?.let {
                 c.save()
