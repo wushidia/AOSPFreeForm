@@ -415,6 +415,7 @@ class Entry : XposedModule() {
         // Shell restores the original task transform when it reparents the recents
         // leash. Reapply the latest frame in that same transaction, before it is shown.
         val recentsFinish = mutableMapOf<IBinder, SurfaceControl.Transaction>()
+        val rotationFinish = mutableMapOf<IBinder, Triple<SurfaceControl.Transaction, List<Int>, Int>>()
         val observer = loader.loadClass(prefix + "freeform.FreeformTaskTransitionObserver")
         for (method in observer.declaredMethods) when (method.name) {
             "onTransitionReady" ->
@@ -424,27 +425,55 @@ class Entry : XposedModule() {
                     // TRANSIT_START_RECENTS_TRANSITION and TRANSIT_END_RECENTS_TRANSITION.
                     // A fullscreen task can enter mini mode after this transition starts.
                     val type = info.call("getType") as Int
+                    val token = chain.getArg(0) as IBinder
+                    val startTx = chain.getArg(2) as SurfaceControl.Transaction
+                    val finishTx = chain.getArg(3) as SurfaceControl.Transaction
                     if (type in 1021..1022) {
-                        recentsFinish[chain.getArg(0) as IBinder] =
-                            chain.getArg(3) as SurfaceControl.Transaction
+                        recentsFinish[token] = finishTx
                         if (type == 1021 && windows.transforms.isNotEmpty())
                             windows.main.post { windows.recents.warm() }
                     }
                     val changes = info.call("getChanges") as List<*>
+                    val rotatedIds = mutableListOf<Int>()
+                    var rotatedWidth = 0
                     for (change in changes) {
                         val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
                         if (task.mode != FREEFORM) continue
+                        val startRot = change.call("getStartRotation") as Int
+                        val endRot = change.call("getEndRotation") as Int
+                        if (type == 6 && startRot != endRot) {
+                            val floating = windows.tasks[task.taskId]
+                            if (floating != null && floating.mode == Mode.MINI && floating.visible && !floating.exiting) {
+                                val leash = change.call("getLeash") as SurfaceControl
+                                if (leash.isValid) {
+                                    startTx.setAlpha(leash, 0f)
+                                    finishTx.setAlpha(leash, 0f)
+                                    rotatedIds += task.taskId
+                                    val epz = runCatching { change.call("getEndParentSize") as? android.graphics.Point }.getOrNull()
+                                    if (epz != null && epz.x > 0) rotatedWidth = epz.x
+                                }
+                            }
+                        }
                         val mode = change.call("getMode")
                         windows.main.post { windows.transition(task, mode == 1 || mode == 3) }
+                    }
+                    if (rotatedIds.isNotEmpty()) {
+                        rotationFinish[token] = Triple(finishTx, rotatedIds, rotatedWidth)
                     }
                     result
                 }
             "onTransitionMerged" ->
                 hook(method).intercept { chain ->
                     val result = chain.proceed()
-                    recentsFinish.remove(chain.getArg(0) as IBinder)?.let { finish ->
+                    val token = chain.getArg(0) as IBinder
+                    recentsFinish.remove(token)?.let { finish ->
                         for (frame in windows.transforms.values) if (frame.visible)
                             frame.applyTo(finish)
+                    }
+                    rotationFinish.remove(token)?.let { (finish, ids, endW) ->
+                        if (endW > 0 && kotlin.math.abs(windows.screen.width() - endW) < 2) {
+                            for (id in ids) windows.transforms[id]?.takeIf { it.visible }?.applyTo(finish)
+                        }
                     }
                     windows.main.post { windows.afterTransition() }
                     result
@@ -452,9 +481,15 @@ class Entry : XposedModule() {
             "onTransitionFinished" ->
                 hook(method).intercept { chain ->
                     val result = chain.proceed()
-                    recentsFinish.remove(chain.getArg(0) as IBinder)?.let { finish ->
+                    val token = chain.getArg(0) as IBinder
+                    recentsFinish.remove(token)?.let { finish ->
                         for (frame in windows.transforms.values) if (frame.visible)
                             frame.applyTo(finish)
+                    }
+                    rotationFinish.remove(token)?.let { (finish, ids, endW) ->
+                        if (endW > 0 && kotlin.math.abs(windows.screen.width() - endW) < 2) {
+                            for (id in ids) windows.transforms[id]?.takeIf { it.visible }?.applyTo(finish)
+                        }
                     }
                     windows.main.post { windows.afterTransition() }
                     result
