@@ -1,8 +1,10 @@
 package io.github.freeform
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.RectF
 import android.net.Uri
+import android.util.Log
 
 internal data class FlymeAction(
     val pkg: String,
@@ -35,14 +37,21 @@ internal val flymeActions = listOf(
 
 internal fun Windows.launchFlymeItem(key: String, origin: RectF, wheelRight: Boolean) {
     val action = flymeActions[key]
-    if (action == null) {
-        launch(key, origin, wheelRight = wheelRight)
-        return
+    try {
+        if (action == null) {
+            if (!launch(key, origin, wheelRight = wheelRight)) return
+        } else {
+            val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == action.pkg }
+            if (open == null) source(action.pkg, origin, icon = true, wheelRight = wheelRight)
+            else open.restore(wheelRight = wheelRight)
+            val intent = action.intent().setPackage(action.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val activity = intent.resolveActivityInfo(app.packageManager, 0)
+            app.startActivity(intent, launchOptions(activity).toBundle())
+        }
+        decor.dim.holdForLaunch()
+    } catch (error: ActivityNotFoundException) {
+        Log.w(TAG, "Flyme launch target unavailable", error)
+    } catch (error: SecurityException) {
+        Log.w(TAG, "Flyme launch denied", error)
     }
-    val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == action.pkg }
-    if (open == null) source(action.pkg, origin, wheelRight = wheelRight)
-    else open.restore(wheelRight = wheelRight)
-    val intent = action.intent().setPackage(action.pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    val activity = intent.resolveActivityInfo(app.packageManager, 0)
-    app.startActivity(intent, launchOptions(activity).toBundle())
 }

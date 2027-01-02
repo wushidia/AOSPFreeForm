@@ -512,6 +512,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         existing?.dispose()
         val mini = pendingMini.remove(id) == info.tokenHandle
         val task = FloatingTask(this, info, leash)
+        // Give Flyme's first OPEN frame a parent for the dim. Attaching before
+        // insertion also keeps the uninitialized task out of the hit regions.
+        if (config.flyme && !mini && saved == null) decor.attach()
         tasks[id] = task
         if (iconLaunch(info)) iconLaunches.add(id)
         val src =
@@ -723,11 +726,11 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         app.getSystemService("statusbar")!!.call("collapsePanels")
     }
 
-    fun launch(pkg: String, rect: RectF, drop: PointF? = null, wheelRight: Boolean? = null) {
+    fun launch(pkg: String, rect: RectF, drop: PointF? = null, wheelRight: Boolean? = null): Boolean {
         val open = tasks.values.lastOrNull { it.info.baseActivity?.packageName == pkg }
         if (open != null) {
             open.restore(wheelRight = wheelRight)
-            return
+            return true
         }
         val current = foreground()
         if (current != null && current.baseActivity?.packageName == pkg) {
@@ -735,7 +738,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
                 current,
                 Launch(RectF(screen), drop = drop, icon = false, origin = Origin.FULL, frame = taskSnapshot(current.taskId), wheelRight = wheelRight),
             )
-            return
+            return true
         }
         val launcher =
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
@@ -743,7 +746,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             app.packageManager
                 .queryIntentActivities(launcher, 0)
                 .firstOrNull { it.activityInfo.exported && it.activityInfo.permission == null }
-                ?.activityInfo ?: return
+                ?.activityInfo ?: return false
         val intent = launcher.setClassName(pkg, entry.name)
         val launch = Launch(RectF(rect), drop = drop, icon = true, wheelRight = wheelRight)
         sources[pkg] = launch
@@ -758,6 +761,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             ),
             launchOptions(entry).toBundle(),
         )
+        return true
     }
 
     fun convert(target: RunningTaskInfo, source: Launch) {

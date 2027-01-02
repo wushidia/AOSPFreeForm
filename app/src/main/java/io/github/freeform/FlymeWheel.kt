@@ -268,8 +268,13 @@ class FlymeWheel(private val host: Windows) {
             return
         }
         val origin = RectF(boxes[index])
-        hide()
+        // AppLauncherWindow starts Mini before asking GestureAppLauncher to
+        // close. Let the new task receive touches while the icons fade out.
+        val params = view.layoutParams as WindowManager.LayoutParams
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        host.wm.updateViewLayout(view, params)
         host.launchFlymeItem(item.pkg, origin, right)
+        dismiss()
     }
 
     fun hide() {

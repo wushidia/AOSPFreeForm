@@ -87,6 +87,7 @@ internal enum class FlymeMove(val millis: Long) {
     }
 
     companion object {
+        const val OPEN_ALPHA_SECONDS = .2f
         private val mode = PathInterpolator(.25f, .1f, .25f, 1f)
         private val ease = PathInterpolator(.42f, 0f, .58f, 1f)
         private val open = PathInterpolator(0f, .52f, .11f, 1f)
@@ -101,7 +102,7 @@ internal enum class FlymeMove(val millis: Long) {
             getInterpolation((s / duration).coerceIn(0f, 1f))
 
         private fun fadeCurve(t: Float) = ((1 - kotlin.math.cos(Math.PI * t.coerceIn(0f, 1f))) / 2).toFloat()
-        fun opacity(s: Float, opening: Boolean) = alpha.at(s, if (opening) .2f else .13f)
+        fun opacity(s: Float, opening: Boolean) = alpha.at(s, if (opening) OPEN_ALPHA_SECONDS else .13f)
         fun pin(from: RectF, to: RectF) = if (from.width() > to.width() + 1f) PIN else MOVE_PIN
     }
 }

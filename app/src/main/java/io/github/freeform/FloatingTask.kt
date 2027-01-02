@@ -153,6 +153,9 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     var right = true
     var opening = false
         private set
+    internal val flymeOpening get() = host.config.flyme && opening && !notificationOpening && mode == Mode.NORMAL
+    internal var flymeOpenProgress = 1f
+        private set
 
     var notificationIcon: android.graphics.drawable.Drawable? = null
         private set
@@ -741,6 +744,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val transaction = SurfaceControl.Transaction()
         t.applyTo(transaction)
         caption.apply(transaction, t)
+        if (flymeOpening && dimsBackground) host.decor.dim.onOpening(this, transaction)
         if (host.config.flyme && exiting && !expanding) host.decor.dim.onClosing(this, transaction)
         if (host.config.flyme && mode == Mode.PINNED) host.decor.handles.onPinned(leash, transaction)
         val highRate = host.config.flyme && animatingFrame
@@ -776,6 +780,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     private fun cancel() {
         pendingShare = false
         opening = false
+        flymeOpenProgress = 1f
         notificationOpening = false
         motion.stop()
         miniSnap = null
@@ -860,6 +865,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             else -> FlymeMove.RETURN
         }
         if (move == FlymeMove.OPEN) {
+            flymeOpenProgress = 0f
             start.set(to)
             start.inset(to.width() * .05f, to.height() * .05f)
         }
@@ -931,6 +937,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     else ((s - if (show && beginAlpha < 1) .10f else 0f) / .15f).coerceIn(0f, 1f),
                 )
             fadeFlymeBar(initialDecor, s, end)
+            // The dim is linear over the same 200 ms as the client's eased alpha.
+            if (move == FlymeMove.OPEN) flymeOpenProgress = (s / FlymeMove.OPEN_ALPHA_SECONDS).coerceAtMost(1f)
             alpha =
                 when {
                     notification -> sine((s - .035f) / .14f)
