@@ -176,8 +176,8 @@ internal class FlymeHandleLayer(private val host: Windows) {
         val parent = layer ?: return
         fun transaction() = pending ?: Transaction().also { pending = it }
 
-        // FloatingTask assigns task layers in insertion order. Anchor below the lowest
-        // visible MINI, including the one being pulled out of its own handler.
+        // MINI layers retain their relative insertion order, including the one
+        // being pulled out of its own handler.
         val next = tasks.firstOrNull {
             it.mode == Mode.MINI && (it.visible || it.exiting) && it.leash.isValid
         }?.leash

@@ -108,13 +108,11 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         update()
     }
 
-    private fun topWindow() = host.tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
-
     // Move the existing shade with the first closing frame. Its brightness and
     // input surface stay unchanged until the last normal window goes away.
     fun onClosing(owner: FloatingTask, frame: SurfaceControl.Transaction) {
         if (task !== owner) return
-        val next = topWindow() ?: return
+        val next = host.topFlymeNormal() ?: return
         task = next
         detector = gestures(next)
         anchor = next.leash
@@ -123,14 +121,20 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
     }
 
     fun update() {
-        val top = topWindow()
+        val top = host.topFlymeNormal()
         if (top == null && !active && appliedAlpha == 0f && anchor == null) return
         val dim = layer ?: attach() ?: return
         val previous = task
-        // Only keep the departing task's Z order during its fade. A later
-        // launcher must not follow a task that's now pinned or hidden.
-        val next = top?.leash ?: anchor?.takeIf { taskDim > 0f && it.isValid }
-            ?: wheelSurface?.takeIf { it.isValid }
+        // FlymeTaskDisplayArea keeps the dim in the task stack. The closing
+        // NORMAL lasts 130 ms, but the shade can outlive its leash by 70 ms.
+        val normal = top?.leash ?: anchor?.takeIf { surface ->
+            taskDim > 0f && surface.isValid &&
+                host.tasks.values.any { it.leash === surface && it.mode == Mode.NORMAL }
+        }
+        // Controls and the wheel are overlays above every task. While only
+        // Pins remain, put the shade below the lowest Pin and its handles (-1).
+        val pin = if (normal == null && active) host.tasks.values.firstOrNull { it.visiblePin } else null
+        val next = normal ?: pin?.leash ?: wheelSurface?.takeIf { it.isValid }
         val resize = bounds != host.screen
         val needsInput = top != null && input == null
         if (top === previous && anchor === next && !resize && !needsInput) {
@@ -144,7 +148,13 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         bounds.set(host.screen)
         anchor = next
         SurfaceControl.Transaction().use { t ->
-            if (next != null) t.call("setRelativeLayer", dim, next, -1)
+            // WM can reassign the existing Pin layers when another task opens.
+            // Restore them together with the shade, before either animation draws.
+            if (top != null && top !== previous) {
+                if (previous?.mode == Mode.MINI) t.setLayer(top.leash, top.layer)
+                for (other in host.tasks.values) if (other.visiblePin) t.setLayer(other.leash, other.layer)
+            }
+            if (next != null) t.call("setRelativeLayer", dim, next, if (pin != null) -2 else -1)
             else t.setLayer(dim, -1)
             t.setCrop(dim, bounds)
             input?.let { t.setCrop(it, bounds).setVisibility(it, top != null) }

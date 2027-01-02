@@ -27,6 +27,10 @@ private fun <T> onMain(action: () -> T): T {
     return work.get()
 }
 
+private fun Any.sameBoundsAndRotation() =
+    call("getStartAbsBounds") == call("getEndAbsBounds") &&
+        call("getStartRotation") == call("getEndRotation")
+
 class Entry : XposedModule() {
     private lateinit var loader: ClassLoader
     private var shell: Windows? = null
@@ -237,11 +241,7 @@ class Entry : XposedModule() {
                                         windows.config.flyme && revealed?.mode == FREEFORM &&
                                             windows.transforms[revealed.taskId]?.visible == true
                                     }
-                                    6 ->
-                                        item.call("getStartAbsBounds") ==
-                                            item.call("getEndAbsBounds") &&
-                                            item.call("getStartRotation") ==
-                                                item.call("getEndRotation")
+                                    6 -> item.sameBoundsAndRotation()
                                     else -> false
                                 }
                         }
@@ -322,9 +322,7 @@ class Entry : XposedModule() {
                             6 ->
                                 changes.size == 1 &&
                                     windows.transforms[task.taskId]?.visible == true &&
-                                    item.call("getStartAbsBounds") ==
-                                        item.call("getEndAbsBounds") &&
-                                    item.call("getStartRotation") == item.call("getEndRotation")
+                                    item.sameBoundsAndRotation()
                             else -> false
                         }
                     } ?: return@intercept chain.proceed()
@@ -360,11 +358,7 @@ class Entry : XposedModule() {
                         relays += item.call("getLeash") as SurfaceControl
                         continue
                     }
-                    if (
-                        mode == 6 &&
-                            item.call("getStartAbsBounds") == item.call("getEndAbsBounds") &&
-                            item.call("getStartRotation") == item.call("getEndRotation")
-                    ) {
+                    if (mode == 6 && item.sameBoundsAndRotation()) {
                         if (other?.mode == 1) continue
                         if (link && other?.mode == FREEFORM && windows.transforms[other.taskId]?.visible == true) {
                             stationary += other.taskId
@@ -414,7 +408,7 @@ class Entry : XposedModule() {
             }
         // Shell restores the original task transform when it reparents the recents
         // leash. Reapply the latest frame in that same transaction, before it is shown.
-        val recentsFinish = mutableMapOf<IBinder, SurfaceControl.Transaction>()
+        val finishFrames = mutableMapOf<IBinder, () -> Unit>()
         val observer = loader.loadClass(prefix + "freeform.FreeformTaskTransitionObserver")
         for (method in observer.declaredMethods) when (method.name) {
             "onTransitionReady" ->
@@ -425,37 +419,58 @@ class Entry : XposedModule() {
                     // A fullscreen task can enter mini mode after this transition starts.
                     val type = info.call("getType") as Int
                     if (type in 1021..1022) {
-                        recentsFinish[chain.getArg(0) as IBinder] =
-                            chain.getArg(3) as SurfaceControl.Transaction
+                        val finish = chain.getArg(3) as SurfaceControl.Transaction
+                        finishFrames[chain.getArg(0) as IBinder] = {
+                            for (frame in windows.transforms.values) if (frame.visible)
+                                frame.applyTo(finish)
+                        }
                         if (type == 1021 && windows.transforms.isNotEmpty())
                             windows.main.post { windows.recents.warm() }
                     }
+                    // A cold OPEN can finish before onTaskAppeared. Like Flyme's
+                    // onShellTransitionReady, preserve the layers in both transactions.
                     val changes = info.call("getChanges") as List<*>
+                    val singleChange = type == 6 && changes.size == 1
+                    val keepPins = windows.config.flyme && (type in 1..4 || singleChange)
+                    val pins = if (keepPins && windows.transforms.isNotEmpty())
+                        windows.transforms.entries.mapNotNullTo(mutableSetOf()) { (id, frame) ->
+                            if (frame.flymePin) id else null
+                        } else null
+                    var freeformChange = false
+                    var normal: Transform? = null
                     for (change in changes) {
                         val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
+                        pins?.remove(task.taskId)
                         if (task.mode != FREEFORM) continue
-                        val mode = change.call("getMode")
+                        val mode = change.call("getMode") as Int
+                        if (type in 1..4 && mode in 1..4) freeformChange = true
+                        if (singleChange && mode == 6 && !pins.isNullOrEmpty() &&
+                            change.call("getParent") == null && change.sameBoundsAndRotation()) {
+                            normal = windows.transforms[task.taskId]?.takeIf {
+                                it.visible && !it.flymePin && it.sc.isValid
+                            }
+                        }
                         windows.main.post { windows.transition(task, mode == 1 || mode == 3) }
                     }
-                    result
-                }
-            "onTransitionMerged" ->
-                hook(method).intercept { chain ->
-                    val result = chain.proceed()
-                    recentsFinish.remove(chain.getArg(0) as IBinder)?.let { finish ->
-                        for (frame in windows.transforms.values) if (frame.visible)
-                            frame.applyTo(finish)
+                    if ((freeformChange || normal != null) && !pins.isNullOrEmpty()) {
+                        val start = chain.getArg(2) as SurfaceControl.Transaction
+                        // A post-launch orientation request can reparent a stationary
+                        // NORMAL. Its temporary root determines the order against Pin.
+                        if (normal != null && info.call("getRootCount") == 1) {
+                            val root = info.call("getRoot", 0)!!.call("getLeash") as SurfaceControl
+                            if (root.isValid) start.setLayer(root, normal.layer)
+                        }
+                        windows.applyFlymePinLayers(start, pins)
+                        val finish = chain.getArg(3) as SurfaceControl.Transaction
+                        finishFrames[chain.getArg(0) as IBinder] = { windows.applyFlymePinLayers(finish, pins) }
                     }
-                    windows.main.post { windows.afterTransition() }
                     result
                 }
+            "onTransitionMerged",
             "onTransitionFinished" ->
                 hook(method).intercept { chain ->
                     val result = chain.proceed()
-                    recentsFinish.remove(chain.getArg(0) as IBinder)?.let { finish ->
-                        for (frame in windows.transforms.values) if (frame.visible)
-                            frame.applyTo(finish)
-                    }
+                    finishFrames.remove(chain.getArg(0) as IBinder)?.invoke()
                     windows.main.post { windows.afterTransition() }
                     result
                 }

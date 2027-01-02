@@ -613,6 +613,32 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         tasks.values.forEach { it.render() }
     }
 
+    internal fun topFlymeNormal() = tasks.values.lastOrNull { it.dimsBackground && it.leash.isValid }
+
+    // Shell and the organizer callback run off the UI thread. Only restore
+    // the Z order, leaving ongoing Pin gestures in control of their bounds.
+    internal fun applyFlymePinLayers(t: SurfaceControl.Transaction, ids: Set<Int> = transforms.keys) {
+        if (!config.flyme) return
+        for (id in ids) {
+            val frame = transforms[id] ?: continue
+            if (frame.flymePin && frame.sc.isValid) t.setLayer(frame.sc, frame.layer)
+        }
+    }
+
+    // Flyme 12 checks isTransientMiniWindow on the outgoing task only.
+    // Our temporary flag also covers shares, logins and notification tasks.
+    internal fun flymeSwapTarget(): FloatingTask? {
+        val task = topFlymeNormal() ?: return null
+        val activity = task.info.baseActivity ?: task.info.baseIntent.component ?: return task
+        val tools = "com.flyme.systemuitools.windowmode.views."
+        if (activity.className == tools + "SlideLaunchAppSettings") return null
+        val payment = activity.packageName == "com.tencent.mm" || activity.packageName == "com.eg.android.AlipayGphone" ||
+            activity.className == tools + "BootInstallActivity"
+        return task.takeUnless {
+            payment && Settings.System.getInt(app.contentResolver, "window_mode_show_payment", 0) != 0
+        }
+    }
+
     val flymeCutoutInsets
         get() = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
     val fullscreenInsets

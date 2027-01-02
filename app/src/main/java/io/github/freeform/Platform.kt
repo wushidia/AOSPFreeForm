@@ -93,8 +93,8 @@ class Change(private val token: Any) {
         transaction.call("setActivityWindowingMode", token, if (enabled) 1 else 0)
     }
 
-    fun focus(value: Boolean) {
-        transaction.call("setFocusable", token, value)
+    fun focus(value: Boolean, target: Any = token) {
+        transaction.call("setFocusable", target, value)
     }
 
     fun top(value: Boolean) {

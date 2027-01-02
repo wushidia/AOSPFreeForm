@@ -40,13 +40,36 @@ class FlymeControls(private val host: Windows) {
     private var pinchSpan = 0f
     private var pinching = false
     private var pending: FloatingTask? = null
-    private val tap = Runnable { pending?.restore(); pending = null }
+    private val tap = Runnable {
+        val task = pending
+        pending = null
+        if (task != null && task.mode == Mode.MINI && task.visible && !task.exiting) task.restore()
+    }
+    // FlymePinWindowControllerImpl schedules the switch on single tap up.
+    // A double tap cancels both halves of the switch on the second DOWN.
+    private val pinTaps = GestureDetector(host.app, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            val task = pending ?: return false
+            if (target?.task !== task || task.mode != Mode.MINI) return false
+            forget(task)
+            task.exit(false)
+            return true
+        }
+    }, host.main)
     private fun dp(n: Int) = host.dp(n).toFloat()
     // MoveHandlerWindow reads dimensions with getDimensionPixelOffset.
     private fun barPx(n: Int) = (n * host.density).toInt()
 
     fun forget(task: FloatingTask) {
-        if (target?.task === task) { target = null; dragging = false; velocity?.recycle(); velocity = null }
+        if (target?.task === task) {
+            target = null
+            dragging = false
+            pinching = false
+            velocity?.recycle()
+            velocity = null
+        }
         if (pending === task) { host.main.removeCallbacks(tap); pending = null }
     }
 
@@ -112,10 +135,7 @@ class FlymeControls(private val host: Windows) {
         for (t in host.tasks.values.toList().asReversed()) {
             if (t.exiting) continue
             when (t.mode) {
-                Mode.NORMAL -> if (t.visible) {
-                    normal = t
-                    break
-                }
+                Mode.NORMAL -> if (normal == null && t.visible) normal = t
                 Mode.MINI -> {
                     if (t.visible) add(t, Part.PIN, t.visual)
                     if (t.enteringHandle != null) handles += t
@@ -139,7 +159,7 @@ class FlymeControls(private val host: Windows) {
     }
 
     fun draw(c: Canvas) {
-        val ordered = host.tasks.values.toList().asReversed()
+        val ordered = host.tasks.values.sortedByDescending { it.layer }
         for (t in ordered) {
             if (!t.visible && !t.exiting) continue
             val b = t.visual
@@ -420,11 +440,15 @@ class FlymeControls(private val host: Windows) {
 
     fun touch(e: MotionEvent): Boolean {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-            val hit = targets.firstOrNull { it.region.contains(e.x.toInt(), e.y.toInt()) } ?: return false
+            fun findTarget() = targets.firstOrNull { it.region.contains(e.x.toInt(), e.y.toInt()) }
+            var hit = findTarget() ?: return false
             if (hit.part == Part.HANDLER && hit.task.from == Mode.MINI &&
                 hit.task.lastHandleUp != 0L && e.eventTime - hit.task.lastHandleUp < 550L) return true
             host.main.removeCallbacks(tap)
-            if (pending != null && pending !== hit.task) tap.run()
+            if (pending != null && pending !== hit.task) {
+                tap.run()
+                hit = findTarget() ?: return true
+            }
             target = hit
             interruptedPin = hit.task.catchMini(hit.part == Part.HANDLER)
             val bar = hit.part == Part.BAR
@@ -443,6 +467,12 @@ class FlymeControls(private val host: Windows) {
         }
         val hit = target ?: return true
         val t = hit.task
+        // A task can also be restored by an app launch during a gesture.
+        if (hit.part == Part.PIN && t.mode != Mode.MINI ||
+            hit.part == Part.RESIZE && t.mode != Mode.NORMAL) {
+            forget(t)
+            return true
+        }
         if (hit.part == Part.BAR) {
             touchBar(t, e)
             return true
@@ -452,7 +482,12 @@ class FlymeControls(private val host: Windows) {
             return true
         }
         val pin = hit.part == Part.PIN
-        if (pin) trackVelocity(e) else velocity?.addMovement(e)
+        if (pin) {
+            pinTaps.onTouchEvent(e)
+            if (target !== hit) return true
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) pending = null
+            trackVelocity(e)
+        } else velocity?.addMovement(e)
         val dx = (if (pin) e.rawX else e.x) - x
         val dy = (if (pin) e.rawY else e.y) - y
         if (pin && e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
@@ -461,8 +496,6 @@ class FlymeControls(private val host: Windows) {
             origin.set(t.box)
             pinching = true
             dragging = true
-            host.main.removeCallbacks(tap)
-            pending = null
             t.startDrag()
             return true
         }
@@ -500,7 +533,6 @@ class FlymeControls(private val host: Windows) {
                 if (!dragging && hypot(dx, dy) > ViewConfiguration.get(host.app).scaledTouchSlop) {
                     dragging = true
                     t.startDrag()
-                    if (pending === t) pending = null
                 }
                 if (!dragging) return true
                 goal.set(origin)
@@ -541,12 +573,9 @@ class FlymeControls(private val host: Windows) {
                 }
                 if (!dragging) {
                     when (hit.part) {
-                        Part.PIN -> if (pending === t) {
-                            pending = null
-                            t.exit(false)
-                        } else {
+                        Part.PIN -> {
                             pending = t
-                            host.main.postDelayed(tap, 220)
+                            host.main.postDelayed(tap, 160)
                         }
                         Part.HANDLER -> t.restore(true)
                         else -> t.render()

@@ -30,6 +30,7 @@ data class Transform(
     val radius: Float,
     val alpha: Float,
     val visible: Boolean,
+    val flymePin: Boolean,
 ) {
     val localRadius get() = radius * 2 / (sx + sy)
 
@@ -122,11 +123,14 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         minimizedMini.offsetTo(left.toFloat(), host.flymePinTop(top, minimizedMini.height()))
     }
 
-    private fun rememberPin(frame: RectF) {
+    private fun pinRatio(frame: RectF): Float {
         val (top, bottom) = pinRange()
-        val ratio = if (bottom == top) 0f else ((frame.top - top) / (bottom - top)).coerceIn(0f, 1f)
-        miniAnchor = ratio
-        host.flymePinPosition = FlymePinPosition(right, ratio)
+        return if (bottom == top) 0f else ((frame.top - top) / (bottom - top)).coerceIn(0f, 1f)
+    }
+
+    private fun rememberPin(frame: RectF) {
+        miniAnchor = pinRatio(frame)
+        host.flymePinPosition = FlymePinPosition(right, miniAnchor)
     }
 
     fun flymeMini() {
@@ -311,6 +315,17 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     internal val dimsBackground
         get() = visible && mode == Mode.NORMAL && !exiting && !pinningNow
 
+    internal val visiblePin
+        get() = mode == Mode.MINI && visible && !exiting && leash.isValid
+
+    // FlymeTaskDisplayArea orders Pin above Mini. Focus only raises a task
+    // within its own group, even when Shell reapplies a cached Transform.
+    internal val layer: Int
+        get() {
+            val base = if (host.config.flyme && mode == Mode.MINI) 10_000 else 200
+            return base + host.tasks.keys.indexOf(id) * 10
+        }
+
     fun settled() = SystemClock.uptimeMillis() - changed > 450
 
     fun dp(n: Int) = host.dp(n)
@@ -474,7 +489,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         host.main.postDelayed(settle, 680)
     }
 
-    private fun configure() {
+    private fun configure(extra: Change.() -> Unit = {}) {
         val density = host.app.resources.displayMetrics.densityDpi * host.config.density / 100
         val background = mode == Mode.PINNED && !parkedMini
         change(token) {
@@ -484,6 +499,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
             noPip(true)
             top(!background)
             focus(this@FloatingTask.mode == Mode.NORMAL)
+            extra()
         }
         miniMinimized = parkedMini
         publishImeBounds()
@@ -714,11 +730,12 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                         alpha *
                         host.recents.reveal(id) *
                         (1 - caption.backdropAlpha),
-                200 + host.tasks.keys.indexOf(id) * 10,
+                layer,
                 crop,
                 if (parked) flymeRadius(frame) else radius,
                 if (parked) 0f else alpha,
                 visible || exiting,
+                host.config.flyme && visiblePin,
             )
         host.transforms[id] = t
         val transaction = SurfaceControl.Transaction()
@@ -1146,7 +1163,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
     }
 
     fun restore(previous: Boolean = false, wheelRight: Boolean? = null) {
-        if (shellFullscreen) return
+        if (shellFullscreen || host.config.flyme && exiting) return
         if (mode == Mode.MINI && host.recents.leaveOverview(id)) return
         if (previous && flymeParkedMini) {
             beginMiniPull()
@@ -1155,35 +1172,49 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
         changed = SystemClock.uptimeMillis()
         val oldMode = mode
+        val outgoing = if (host.config.flyme && oldMode == Mode.MINI && !previous)
+            host.flymeSwapTarget() else null
         mode = if (previous) from else Mode.NORMAL
         if (host.config.flyme) {
             // A mini can settle on the opposite edge if its preferred slot is occupied.
             // Use its actual destination even when tapped during the settling animation.
+            val slot = settleTarget.takeUnless { it.isEmpty || pinningNow } ?: box
             val side = when {
                 wheelRight != null -> wheelRight
                 host.wideScreen && oldMode == Mode.MINI && mode == Mode.NORMAL ->
-                    (settleTarget.takeUnless { it.isEmpty } ?: box).centerX() > host.screen.centerX()
+                    outgoing?.flymeWideRight ?: (slot.centerX() > host.screen.centerX())
                 else -> null
             }
             if (side != null) {
                 flymeWideRight = side && host.config.flymeRightWindow
                 normal.set(taskGeometry(landscape).visible)
             }
-            configure()
-        }
-        if (oldMode == Mode.MINI && mode == Mode.NORMAL && !host.config.flyme) {
-            normal.offsetTo(
-                if (right) box.right - normal.width() else box.left,
-                box.centerY() - normal.height() / 2,
-            )
-            clamp(normal)
-        }
-        change(token) {
-            top(true)
-            focus(this@FloatingTask.mode == Mode.NORMAL)
-            order(true)
-        }
-        if (!host.config.flyme) {
+            // Flyme 12 postSwitchTasksByNewFrontTask. Vacate the slot before
+            // computing its new bounds and hand over focus in one transaction.
+            if (outgoing != null) {
+                outgoing.changed = changed
+                outgoing.mode = Mode.MINI
+                outgoing.right = slot.centerX() > host.screen.centerX()
+                outgoing.flymePinLarge = flymePinLarge
+                outgoing.miniAnchor = pinRatio(slot)
+            }
+            configure {
+                if (outgoing != null) focus(false, outgoing.token)
+                order(true)
+            }
+        } else {
+            if (oldMode == Mode.MINI && mode == Mode.NORMAL) {
+                normal.offsetTo(
+                    if (right) box.right - normal.width() else box.left,
+                    box.centerY() - normal.height() / 2,
+                )
+                clamp(normal)
+            }
+            change(token) {
+                top(true)
+                focus(this@FloatingTask.mode == Mode.NORMAL)
+                order(true)
+            }
             // The task stayed visible to WM. Keep its first frame hidden until
             // the bubble starts fading out, even when restoring straight to NORMAL.
             if (miniMinimized) alpha = 0f
@@ -1194,6 +1225,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         if (mode == Mode.NORMAL) {
             atm.call("setFocusedTask", id)
             tip()
+        }
+        if (outgoing != null) {
+            val pin = outgoing.destination()
+            outgoing.rememberPin(pin)
+            outgoing.animate(pin, toMini = true)
         }
         val target = destination()
         if (host.config.flyme && mode == Mode.MINI) rememberPin(target)
@@ -1352,13 +1388,16 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 return@finish
             }
             host.transforms.remove(id)
-            if (close && host.config.flyme && host.tasks.values.any { it.dimsBackground }) {
+            val closingNormal = mode == Mode.NORMAL
+            if (close && host.config.flyme &&
+                host.tasks.values.any { it.dimsBackground || closingNormal && it.visiblePin }) {
                 // Restoring alpha and scale before WM reorders the task exposes a
                 // fullscreen frame behind the next window. Commit both together.
                 val outgoing = leash.copyForTask()
                 reset().commitWithFrame { frame ->
                     frame.use {
                         resetSurface(it, outgoing)
+                        if (closingNormal) host.applyFlymePinLayers(it)
                         it.apply()
                     }
                     outgoing.release()

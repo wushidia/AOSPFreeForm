@@ -35,10 +35,10 @@ internal class PinSpring(start: Float, private val end: Float, velocity: Float, 
     }
 }
 
-// Timing from SunOS PopUpViewModeAnimation / PopUpViewVisibilityAnimation.
-// SunOS "Mini" is our NORMAL, "Pinned" is our MINI (not the edge handle).
+// Flyme 10 FlymeWindowControllerUtils restores Pin with a 50 ms start
+// offset on the 500 ms scale. Flyme Mini is our NORMAL, Pin is our MINI.
 internal enum class FlymeMove(val millis: Long) {
-    OPEN(500), CLOSE(130), DISMISS_PIN(300), PIN(520), MOVE_PIN(420), RESTORE(500),
+    OPEN(500), CLOSE(130), DISMISS_PIN(300), PIN(520), MOVE_PIN(420), RESTORE(550),
     FULLSCREEN(420), MINI_FULLSCREEN(400), FROM_FULL(336), RESIZE(550), SLIDE_IN(400), SLIDE_OUT(200),
     BAR_RETURN(200), RETURN(420);
 
