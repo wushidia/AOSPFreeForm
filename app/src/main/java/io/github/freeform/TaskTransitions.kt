@@ -10,9 +10,26 @@ internal fun Any.sameBoundsAndRotation() =
     call("getStartAbsBounds") == call("getEndAbsBounds") &&
         call("getStartRotation") == call("getEndRotation")
 
+internal fun Windows.transitionFrame(task: RunningTaskInfo) =
+    transforms[task.taskId]?.takeIf { it.token == task.tokenHandle && it.sc.isValid }
+
 // Shell owns both transactions. Only read the published task frames from this
 // thread. A merged child keeps its own finish transaction until the parent ends.
 internal fun XposedModule.installTaskTransitions(loader: ClassLoader, windows: Windows) {
+    // Shell prepares the start state after notifying observers. A merge can
+    // consume it before setupAnimHierarchy, which also writes the position.
+    val transitions = loader.loadClass("com.android.wm.shell.transition.Transitions")
+    for (method in transitions.declaredMethods) {
+        if (method.name != "setupStartState" && method.name != "setupAnimHierarchy") continue
+        if (method.parameterTypes.firstOrNull()?.name != "android.window.TransitionInfo" ||
+            method.parameterTypes.getOrNull(1) != Transaction::class.java) continue
+        hook(method).intercept { chain ->
+            val result = chain.proceed()
+            if (windows.config.enabled && windows.config.flyme)
+                windows.restoreTaskStart(chain.getArg(0)!!, chain.getArg(1) as Transaction)
+            result
+        }
+    }
     val finishes = mutableMapOf<IBinder, MutableList<() -> Unit>>()
     val observer = loader.loadClass("com.android.wm.shell.freeform.FreeformTaskTransitionObserver")
     for (method in observer.declaredMethods) when (method.name) {
@@ -43,6 +60,31 @@ internal fun XposedModule.installTaskTransitions(loader: ClassLoader, windows: W
     }
 }
 
+private fun Windows.restoreTaskStart(info: Any, start: Transaction) {
+    if (info.call("getType") as Int !in 0..6) return
+    val changes = info.call("getChanges") as List<*>
+    for (change in changes) {
+        val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
+        if (!accepts(task) || change.call("getParent") != null) continue
+        val mode = change.call("getMode")
+        val frame = transitionFrame(task)
+        if (frame == null) {
+            // Keep the unscaled starting window hidden until main publishes
+            // the first frame, including when Shell merges this OPEN.
+            if ((mode == 1 || mode == 3) && iconLaunch(task)) {
+                val leash = change.call("getLeash") as SurfaceControl
+                if (leash.isValid) start.setAlpha(leash, 0f)
+            }
+            continue
+        }
+        if (frame.normalTask == null) continue
+        when (mode) {
+            1, 3 -> frame.applyTo(start)
+            6 -> if (change.sameBoundsAndRotation()) frame.applyTo(start)
+        }
+    }
+}
+
 private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Transaction): (() -> Unit)? {
     val type = info.call("getType") as Int
     if (type == 1021 && transforms.isNotEmpty()) main.post { recents.warm() }
@@ -61,7 +103,7 @@ private fun Windows.transitionFrames(info: Any, start: Transaction, finish: Tran
         if (!pins.isNullOrEmpty()) {
             // A stationary Pin can itself parent two changing activities.
             if (mode == 6 && accepts(task) && change.sameBoundsAndRotation() && change.ownsAnimationRoot(changes)) {
-                rootOwner = transforms[task.taskId]?.takeIf { it.visible && it.sc.isValid }
+                rootOwner = transitionFrame(task)?.takeIf { it.visible }
             } else pins.remove(task.taskId)
         }
         if (task.mode != FREEFORM) continue

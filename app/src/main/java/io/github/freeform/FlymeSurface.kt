@@ -78,7 +78,7 @@ internal class FlymeSurface(private val host: Windows) : Runnable {
             val frame = host.transforms[task.id] ?: continue
             if (host.tasks[task.id] !== task || frame.sc !== task.leash || !frame.sc.isValid) continue
             // Compare with the last submitted frame, never an intermediate MOVE.
-            val previous = if (task.animatingFrame) animating[task] else null
+            val previous = if (task.animatingFrame && !task.closingNormal) animating[task] else null
             frame.applyTo(transaction, previous)
             task.caption.apply(transaction, frame)
             if (task.flymeOpening && task.dimsBackground) decor.dim.onOpening(task, transaction)
@@ -86,7 +86,10 @@ internal class FlymeSurface(private val host: Windows) : Runnable {
                 decor.dim.onBarToPin(task, transaction)
                 decor.handles.onPinLayerChanged(transaction)
             }
-            if (task.exiting && !task.expanding) decor.dim.onClosing(task, transaction)
+            if (task.closingNormal) {
+                decor.dim.onClosing(task, transaction)
+                task.commitClose(transaction)
+            }
             if (task.mode == Mode.PINNED) decor.handles.onPinned(task.leash, transaction)
             if (task.animatingFrame) {
                 highRate = true

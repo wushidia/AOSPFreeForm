@@ -196,9 +196,10 @@ class Entry : XposedModule() {
                         if (method.parameterCount == 4) {
                             val start = chain.getArg(2) as SurfaceControl.Transaction
                             val finish = chain.getArg(3) as SurfaceControl.Transaction
-                            windows.transforms[task.taskId]?.takeIf { it.token == task.tokenHandle }?.let {
+                            windows.transitionFrame(task)?.let {
                                 it.applyTo(start)
-                                it.applyTo(finish)
+                                // Flyme publishes the latest frame on transition finish.
+                                if (it.normalTask == null) it.applyTo(finish)
                             }
                             windows.main.post {
                                 windows.transition(task, method.name == "onTaskOpening")

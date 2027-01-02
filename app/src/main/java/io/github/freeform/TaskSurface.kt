@@ -1,5 +1,6 @@
 package io.github.freeform
 
+import android.app.ActivityManager.RunningTaskInfo
 import android.graphics.Rect
 import android.graphics.RectF
 import android.view.SurfaceControl
@@ -20,6 +21,7 @@ data class Transform(
     val alpha: Float,
     val visible: Boolean,
     val flymePin: Boolean,
+    val normalTask: RunningTaskInfo?,
 ) {
     val localRadius get() = radius * 2 / (sx + sy)
 
@@ -97,13 +99,14 @@ internal fun FloatingTask.surfaceFrame(frame: RectF, parked: Boolean, previous: 
         crop,
         if (parked) flymeRadius(frame) else radius,
         if (parked) 0f else alpha,
-        visible || exiting,
+        if (closingNormal) alpha > 0f else visible || exiting,
         host.config.flyme && visiblePin,
+        info.takeIf { host.config.flyme && mode == Mode.NORMAL && !expanding },
     )
 }
 
 internal val FloatingTask.syncDecor: Boolean
-    get() = host.config.flyme && (decorAlpha > 0f || flymeHandle != null || flymeBarToPin) ||
+    get() = closingNormal || host.config.flyme && (decorAlpha > 0f || flymeHandle != null || flymeBarToPin) ||
         snapshot != null || notificationOpening || host.recents.reveal(id) != 1f
 
 internal fun SurfaceControl.Transaction.submit(host: Windows, sync: Boolean, highRate: Boolean) {

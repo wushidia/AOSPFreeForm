@@ -104,6 +104,7 @@ class Controls(val host: Windows) : View(host.app) {
         dim.release()
         viewTreeObserver.call("removeOnComputeInternalInsetsListener", insets)
         host.wm.removeViewImmediate(this)
+        for (task in host.tasks.values) task.onControlsDetached()
         velocity?.recycle()
         velocity = null
         menu.clear()

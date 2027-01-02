@@ -140,6 +140,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     var exiting = false
     private var removing = false
+    internal val closingNormal get() = host.config.flyme && mode == Mode.NORMAL && exiting && !expanding
+    private var closeFinish: (() -> Unit)? = null
     var moving = false
     var alpha = 1f
     val box = RectF()
@@ -593,7 +595,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         }
 
     fun themeChanged() {
-        if (shellFullscreen) return
+        if (shellFullscreen || closingNormal) return
         host.flymeSurface.forget(this)
         host.main.removeCallbacks(showTip)
         host.main.removeCallbacks(hideTip)
@@ -689,6 +691,7 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     private fun cancel() {
         host.flymeSurface.interrupt(this)
+        closeFinish = null
         motion.stop()
         follow.stop()
         pendingShare = false
@@ -741,13 +744,11 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
         val small = mode == Mode.MINI && !pinning
         val show = mode == Mode.NORMAL && !exiting && !pinning
         val duration = move?.millis ?: ms
-        motion.play(
-            duration,
-            {
-                finishTransition()
-                done()
-            },
-        ) { s, end ->
+        fun finish() {
+            finishTransition()
+            done()
+        }
+        motion.play(duration, { if (closeFinish == null) finish() }) { s, end ->
             if (end) {
                 // The landing frame joins the Pin layer but still submits with
                 // Controls, so it cannot overtake the last on-draw transaction.
@@ -800,7 +801,34 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                     pinning -> 1 - cover
                     else -> mix(beginAlpha, 1f, sine(s / .15f))
                 }
+            // The last NORMAL frame still belongs to ViewRoot. Defer both
+            // move-to-back and Shell's finish until its hidden frame commits.
+            if (end && move == FlymeMove.CLOSE && closingNormal && leash.isValid) {
+                alpha = 0f
+                closeFinish = ::finish
+            }
             renderMotion()
+        }
+    }
+
+    internal fun commitClose(t: SurfaceControl.Transaction) {
+        val finish = closeFinish ?: return
+        val surface = leash
+        t.addTransactionCommittedListener(host.app.mainExecutor) {
+            if (host.tasks[id] === this && leash === surface && closeFinish === finish) {
+                closeFinish = null
+                finish()
+            }
+        }
+    }
+
+    // A screen lock can remove Controls before ViewRoot draws the last frame.
+    internal fun onControlsDetached() {
+        if (closeFinish == null || !leash.isValid) return
+        SurfaceControl.Transaction().use {
+            it.setVisibility(leash, false).setAlpha(leash, 0f)
+            commitClose(it)
+            it.apply()
         }
     }
 
@@ -1232,7 +1260,8 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
 
     fun exit(close: Boolean, animated: Boolean = true, end: RectF? = null, split: Int? = null) {
         if (exiting) return
-        val removeTask = close && host.config.flyme && host.config.flymeRemoveOnClose
+        val flymeClose = close && host.config.flyme
+        val removeTask = flymeClose && host.config.flymeRemoveOnClose
         if (close && visible && !temporary && !removeTask) host.recents.background(this)
         exiting = true
         val target =
@@ -1264,19 +1293,23 @@ class FloatingTask(val host: Windows, var info: RunningTaskInfo, var leash: Surf
                 return@finish
             }
             host.transforms.remove(id)
-            val closingNormal = mode == Mode.NORMAL
-            if (close && host.config.flyme &&
-                host.tasks.values.any { it.dimsBackground || closingNormal && it.visiblePin }) {
-                // Restoring alpha and scale before WM reorders the task exposes a
-                // fullscreen frame behind the next window. Commit both together.
+            val normalClose = mode == Mode.NORMAL
+            if (flymeClose && leash.isValid && (normalClose || host.tasks.values.any { it.dimsBackground })) {
+                // Even the last NORMAL can expose a fullscreen frame. Keep the
+                // cropped task hidden until WM commits its new parent and order.
                 val outgoing = leash.copyForTask()
                 reset().commitWithFrame { frame ->
-                    frame.use {
-                        resetSurface(it, outgoing)
-                        if (closingNormal) host.applyFlymePinLayers(it)
-                        it.apply()
+                    try {
+                        frame.use {
+                            val current = host.transforms[id]
+                            if (current?.token == token) current.applyTo(it)
+                            else if (outgoing.isValid) resetSurface(it, outgoing)
+                            if (normalClose) host.applyFlymePinLayers(it)
+                            it.apply()
+                        }
+                    } finally {
+                        outgoing.release()
                     }
-                    outgoing.release()
                 }
                 dispose(restoreSurface = false)
                 return@finish

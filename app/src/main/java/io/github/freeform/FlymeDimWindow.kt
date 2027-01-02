@@ -137,16 +137,13 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         update(host.topFlymeNormal(), frame)
     }
 
-    // Move the existing shade with the first closing frame. Its brightness and
-    // input surface stay unchanged until the last normal window goes away.
+    // Transfer input on the first closing frame. The last NORMAL releases
+    // its relative layer in the same transaction that hides the task.
     fun onClosing(owner: FloatingTask, frame: Transaction) {
-        if (task !== owner) return
-        val next = host.topFlymeNormal() ?: return
-        task = next
-        detector = gestures(next)
-        anchor = next.leash
-        host.transforms[next.id]?.applyTo(frame)
-        frame.call("setRelativeLayer", layer, next.leash, -1)
+        if (task !== owner && (anchor !== owner.leash || owner.animatingFrame)) return
+        val next = host.topFlymeNormal()
+        if (next != null) host.transforms[next.id]?.applyTo(frame)
+        update(next, frame)
     }
 
     fun update() = update(host.topFlymeNormal(), null)
@@ -173,7 +170,9 @@ internal class FlymeDimWindow(private val host: Windows, private val idle: () ->
         // NORMAL lasts 130 ms, but the shade can outlive its leash by 70 ms.
         val normal = top?.leash ?: anchor?.takeIf { surface ->
             taskDim > 0f && surface.isValid &&
-                host.tasks.values.any { it.leash === surface && it.mode == Mode.NORMAL }
+                host.tasks.values.any {
+                    it.leash === surface && it.mode == Mode.NORMAL && (!it.closingNormal || it.animatingFrame)
+                }
         }
         // Controls and the wheel are overlays above every task. While only
         // Pins remain, put the shade below the lowest Pin and its handles (-1).

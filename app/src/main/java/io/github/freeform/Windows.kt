@@ -530,11 +530,14 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         if (task.token != info.tokenHandle) return
         // A CHANGE leaves the freeform listener before its animation can start.
         if (task.shellFullscreen) return
-        task.dispose()
         // A launcher can move the existing task to fullscreen before Shell sees the reopen.
         val live =
             recentTasks().firstOrNull { it.taskId == task.id && it.tokenHandle == task.token }
-        if (live != null && live.mode != FREEFORM) {
+        val moved = live != null && live.mode != FREEFORM
+        // A vanished closing task can still be on Shell's animation leash.
+        // Only restore it for an actual handoff to another windowing mode.
+        task.dispose(restoreSurface = !task.closingNormal || moved)
+        if (moved) {
             change(task.token) {
                 focus(true)
                 top(false)
