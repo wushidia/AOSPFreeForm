@@ -63,6 +63,15 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
 
     val iconLaunches = ConcurrentHashMap.newKeySet<Int>()
     val transforms = ConcurrentHashMap<Int, Transform>()
+    internal val pendingCloseResets = ConcurrentHashMap<Int, Pair<SurfaceControl, Runnable>>()
+    internal val recentlyExited = ConcurrentHashMap<Int, Long>()
+
+    internal fun cancelPendingCloseReset(id: Int) {
+        pendingCloseResets.remove(id)?.let { (sc, runnable) ->
+            main.removeCallbacks(runnable)
+            sc.release()
+        }
+    }
     val notifications = Notifications(this)
     val sidebar = Sidebar(this)
     var catalog = LauncherCatalog(this)
@@ -480,6 +489,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         app.unregisterReceiver(packages)
         app.unregisterReceiver(launcherChanges)
         app.unregisterReceiver(events)
+        pendingCloseResets.keys.toList().forEach(::cancelPendingCloseReset)
         main.removeCallbacksAndMessages(null)
         notifications.detach()
         split.clear()
@@ -511,6 +521,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
         existing?.dispose()
         val mini = pendingMini.remove(id) == info.tokenHandle
+        recentlyExited.remove(id)
         val task = FloatingTask(this, info, leash)
         tasks[id] = task
         if (iconLaunch(info)) iconLaunches.add(id)
