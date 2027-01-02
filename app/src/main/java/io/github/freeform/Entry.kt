@@ -120,6 +120,30 @@ class Entry : XposedModule() {
             }
             result
         }
+        // Clear All / swipe-dismiss removes tasks from RecentTasks immediately,
+        // while slow processes may take up to 10s (destroyTimeout) before firing
+        // onTaskVanished. Drop their bubbles/overlays as soon as removal begins.
+        val taskRemovedHook: (io.github.libxposed.api.XposedInterface.Chain) -> Any? = { chain ->
+            if (chain.thisObject?.javaClass == stack) {
+                val arg = chain.getArg(0)
+                val id = if (arg is RunningTaskInfo) arg.taskId else arg as Int
+                windows.main.post { windows.removed(id) }
+            }
+            chain.proceed()
+        }
+        val hookedRemoved = mutableSetOf<String>()
+        fun hookRemovalMethods(cls: Class<*>?) {
+            cls?.declaredMethods?.filter {
+                (it.name == "onTaskRemoved" && it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType) ||
+                    (it.name == "onTaskRemovalStarted" && it.parameterCount == 1 &&
+                        (it.parameterTypes[0] == RunningTaskInfo::class.java || it.parameterTypes[0] == Int::class.javaPrimitiveType))
+            }?.forEach { m ->
+                val sig = "${m.name}(${m.parameterTypes.joinToString(",") { it.name }})"
+                if (hookedRemoved.add(sig)) hook(m).intercept(taskRemovedHook)
+            }
+        }
+        hookRemovalMethods(stack)
+        hookRemovalMethods(stack.superclass)
         // Android may leave an always-on-top root visible even after it accepted
         // moveTaskToBack. Its TO_BACK request still identifies the departing task.
         val player = loader.loadClass(prefix + "transition.Transitions\$TransitionPlayerImpl")
@@ -424,6 +448,7 @@ class Entry : XposedModule() {
                     // TRANSIT_START_RECENTS_TRANSITION and TRANSIT_END_RECENTS_TRANSITION.
                     // A fullscreen task can enter mini mode after this transition starts.
                     val type = info.call("getType") as Int
+                    val startTx = chain.getArg(2) as SurfaceControl.Transaction
                     if (type in 1021..1022) {
                         recentsFinish[chain.getArg(0) as IBinder] =
                             chain.getArg(3) as SurfaceControl.Transaction
@@ -435,6 +460,17 @@ class Entry : XposedModule() {
                         val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
                         if (task.mode != FREEFORM) continue
                         val mode = change.call("getMode")
+                        if (mode == 2) {
+                            val floating = windows.tasks[task.taskId]
+                            if (floating != null && !floating.exiting && !floating.shellFullscreen) {
+                                floating.closing = true
+                                (change.call("getLeash") as? SurfaceControl)?.takeIf { it.isValid }?.let { leash ->
+                                    startTx.setVisibility(leash, false).setAlpha(leash, 0f)
+                                }
+                                windows.main.post { windows.removed(task.taskId) }
+                                continue
+                            }
+                        }
                         windows.main.post { windows.transition(task, mode == 1 || mode == 3) }
                     }
                     result
@@ -577,6 +613,7 @@ class Entry : XposedModule() {
         installWindowBars(loader, prefs)
         installMiniLifecycle(loader, prefs)
         installFlymeCornerInput(loader, prefs)
+        installTaskRemovalBridge(loader, prefs)
         val wm = loader.loadClass("com.android.server.wm.WindowManagerService")
         installTaskState(wm)
         // BackNavigationController cancels a pending outside tap when it takes the
@@ -949,6 +986,77 @@ class Entry : XposedModule() {
             args[5] = options
             launchPanel(Panel(target, notification = false)) { chain.proceed(args) }
         }
+    }
+
+    private fun installTaskRemovalBridge(loader: ClassLoader, prefs: SharedPreferences) {
+        runCatching {
+            val supervisorCls = loader.loadClass("com.android.server.wm.ActivityTaskSupervisor")
+            val taskCls = loader.loadClass("com.android.server.wm.Task")
+            fun notifyRemoved(supervisor: Any, task: Any) {
+                if (!prefs.getBoolean("enabled", true)) return
+                if (task.call("getWindowingMode") != FREEFORM) return
+                val id = task.field("mTaskId") as? Int ?: return
+                if (id < 0) return
+                val service = supervisor.field("mService") ?: return
+                val context = service.field("mContext") as? android.content.Context ?: return
+                val handler = service.field("mH") as? Handler ?: return
+                handler.post {
+                    runCatching {
+                        context.sendBroadcast(
+                            Intent(TASK_REMOVED).apply {
+                                setPackage(SYSTEM_UI)
+                                addFlags(
+                                    Intent.FLAG_RECEIVER_FOREGROUND or
+                                        Intent.FLAG_RECEIVER_REGISTERED_ONLY
+                                )
+                                putExtra("task", id)
+                            },
+                            "android.permission.STATUS_BAR_SERVICE",
+                            android.app.BroadcastOptions.makeBasic()
+                                .setShareIdentityEnabled(true)
+                                .toBundle(),
+                        )
+                    }.onFailure { Log.w(TAG, "TASK_REMOVED broadcast failed for $id", it) }
+                }
+            }
+            supervisorCls.declaredMethods.filter {
+                it.name == "onRecentTaskRemoved" &&
+                    it.parameterCount in 3..4 &&
+                    it.parameterTypes[0] == taskCls &&
+                    it.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                    it.parameterTypes[2] == Boolean::class.javaPrimitiveType
+            }.forEach { method ->
+                hook(method).intercept { chain ->
+                    val task = chain.getArg(0)
+                    val wasTrimmed = chain.getArg(1) == true
+                    val killProcess = chain.getArg(2) == true
+                    val result = chain.proceed()
+                    if (task != null && (wasTrimmed || killProcess)) {
+                        runCatching { notifyRemoved(chain.thisObject!!, task) }
+                            .onFailure { Log.w(TAG, "onRecentTaskRemoved bridge failed", it) }
+                    }
+                    result
+                }
+            }
+            supervisorCls.declaredMethods.filter {
+                it.name == "removeTask" &&
+                    it.parameterCount == 7 &&
+                    it.parameterTypes[0] == taskCls &&
+                    it.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                    it.parameterTypes[2] == Boolean::class.javaPrimitiveType
+            }.forEach { method ->
+                hook(method).intercept { chain ->
+                    val task = chain.getArg(0)
+                    val killProcess = chain.getArg(1) == true
+                    val removeFromRecents = chain.getArg(2) == true
+                    if (task != null && (killProcess || removeFromRecents)) {
+                        runCatching { notifyRemoved(chain.thisObject!!, task) }
+                            .onFailure { Log.w(TAG, "removeTask bridge failed", it) }
+                    }
+                    chain.proceed()
+                }
+            }
+        }.onFailure { Log.w(TAG, "installTaskRemovalBridge failed", it) }
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {

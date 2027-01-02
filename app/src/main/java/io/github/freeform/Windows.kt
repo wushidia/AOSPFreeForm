@@ -27,6 +27,7 @@ data class Launch(
 class Relay(val component: ComponentName, val caption: TaskCaption)
 
 internal const val NAVIGATION_PANEL = 2024 // TYPE_NAVIGATION_BAR_PANEL
+internal const val TASK_REMOVED = "$PACKAGE.TASK_REMOVED"
 
 class Windows(val app: Application, private val prefs: SharedPreferences, loader: ClassLoader) {
     val main = Handler(Looper.getMainLooper())
@@ -314,6 +315,15 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         }
     }
 
+    private val taskRemoved =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (sentFromPackage != "android") return
+                val id = intent.getIntExtra("task", -1)
+                if (id >= 0) removed(id)
+            }
+        }
+
     private val events =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -447,6 +457,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             addDataScheme("package")
         }, Context.RECEIVER_NOT_EXPORTED)
         app.registerReceiver(
+            taskRemoved,
+            IntentFilter(TASK_REMOVED),
+            "android.permission.STATUS_BAR_SERVICE",
+            null,
+            Context.RECEIVER_EXPORTED,
+        )
+        app.registerReceiver(
             events,
             IntentFilter().apply {
                 addAction(REQUEST_TASK_STATE)
@@ -479,6 +496,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         app.unregisterReceiver(external)
         app.unregisterReceiver(packages)
         app.unregisterReceiver(launcherChanges)
+        app.unregisterReceiver(taskRemoved)
         app.unregisterReceiver(events)
         main.removeCallbacksAndMessages(null)
         notifications.detach()
@@ -526,6 +544,11 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         decor.attach()
         recents.appeared(task)
         Log.i(TAG, "task $id appeared ${task.mode} ${task.box}")
+    }
+
+    fun removed(id: Int) {
+        val task = tasks[id] ?: return
+        task.dismissRemoved()
     }
 
     fun vanish(info: RunningTaskInfo) {
