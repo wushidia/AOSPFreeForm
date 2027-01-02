@@ -188,7 +188,7 @@ class FlymeWheel(private val host: Windows) {
         val curves = if (enter) opening else closing
         val first = if (enter) .13f else .1f
         val second = if (enter) .25f else .1f
-        view.requestedFrameRate = FLYME_ANIMATION_RATE
+        view.requestedFrameRate = view.display.flymeAnimationRate()
         animation.play(if (enter) 380 else 200, {
             when {
                 !enter -> hide()

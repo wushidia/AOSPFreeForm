@@ -30,7 +30,7 @@ internal const val NAVIGATION_PANEL = 2024 // TYPE_NAVIGATION_BAR_PANEL
 
 class Windows(val app: Application, private val prefs: SharedPreferences, loader: ClassLoader) {
     val main = Handler(Looper.getMainLooper())
-    val wm = app.getSystemService(WindowManager::class.java)
+    val wm: WindowManager = app.getSystemService(WindowManager::class.java)
     private val keyguard = app.getSystemService(KeyguardManager::class.java)
     @Volatile var config = Config.load(prefs)
     val tasks = linkedMapOf<Int, FloatingTask>()
@@ -61,7 +61,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         return relay.caption
     }
 
-    val iconLaunches = ConcurrentHashMap.newKeySet<Int>()
+    val iconLaunches: ConcurrentHashMap.KeySetView<Int?, Boolean?> = ConcurrentHashMap.newKeySet<Int>()
     val transforms = ConcurrentHashMap<Int, Transform>()
     val notifications = Notifications(this)
     val sidebar = Sidebar(this)
@@ -88,13 +88,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             else (baseActivity ?: baseIntent.component)?.packageName
 
     fun iconLaunch(task: RunningTaskInfo): Boolean {
-        if (
-            task.taskId in iconLaunches ||
+        return task.taskId in iconLaunches ||
                 sources[task.taskId.toString()]?.icon == true ||
-                notifications.matches(task)
-        )
-            return true
-        return task.sourceKey?.let { sources[it]?.icon } == true
+                notifications.matches(task) || task.sourceKey?.let { sources[it]?.icon } == true
     }
 
     fun overview() {
@@ -111,6 +107,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
 
     val decor = Controls(this)
+    internal val flymeSurface = FlymeSurface(this)
     private val pendingMini = mutableMapOf<Int, Any>()
     var ime = 0
         private set
@@ -284,8 +281,9 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             sidebar.refresh()
             wheel.hide()
             if (before.theme != config.theme) {
-                flymePicker?.exit(true, false)
+                flymePicker?.exit(close = true, animated = false)
                 decor.detach()
+                flymeSurface.release()
                 tasks.values.forEach { if (!it.isFlymePicker) it.themeChanged() }
                 if (active() && tasks.isNotEmpty()) decor.attach()
             }
@@ -302,7 +300,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
             recents.clear()
             sidebar.hide()
             wheel.hide()
-            flymePicker?.exit(true, false)
+            flymePicker?.exit(close = true, animated = false)
             decor.detach()
         } else {
             sidebar.ensure()
@@ -480,6 +478,10 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         decor.detach()
         tasks.values.filter { it.shellFullscreen }.forEach { it.dispose() }
         val saved = ArrayList(tasks.values.toList().map { it.save() })
+        flymeSurface.release()
+        // The next module instance owns the saved leashes from here on.
+        transforms.clear()
+        tasks.clear()
         return saved
     }
 
@@ -495,6 +497,7 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         val id = info.taskId
         val existing = tasks[id]
         if (existing != null && existing.token == info.tokenHandle && !existing.shellFullscreen) {
+            flymeSurface.forget(existing)
             existing.leash.release()
             existing.leash = leash
             if (active()) decor.attach()
@@ -562,21 +565,33 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         // WindowOrganizer applies the override only to activities already in the task.
         if (changedPage) change(task.token) { fullscreenActivities(true) }
         task.onSharePageChanged()
-        if (
-            info.isVisible &&
-                info.focused &&
-                task.mode == Mode.NORMAL &&
-                tasks.values.last() !== task
-        )
-            raise(task, false)
+        val raised = info.isVisible && info.focused && task.mode == Mode.NORMAL && tasks.values.last() !== task
+        if (raised) raise(task, false)
         if (!wasVisible && info.isVisible && task.mode == Mode.PINNED && !task.parkedMini && task.settled())
             task.restore()
-        else task.render()
+        else if (!raised || !config.flyme) task.render()
+        if (config.flyme && info.focused && task.mode == Mode.MINI) checkMiniFocus()
         if (!wasVisible) dismissPickerBehind(task)
+    }
+
+    // Only one task can own focus on the default display. Read the task list
+    // once when several Pin callbacks arrive together, after WM has reordered.
+    private val miniFocus = Runnable {
+        if (closed || !config.flyme || tasks.values.none { it.mode == Mode.MINI && !it.exiting }) return@Runnable
+        val list = recentTasks()
+        val focused = list.firstOrNull { it.focused } ?: return@Runnable
+        val task = tasks[focused.taskId] ?: return@Runnable
+        if (task.mode == Mode.MINI && task.token == focused.tokenHandle && !task.exiting && !task.moving)
+            task.releaseFocus(list)
+    }
+
+    internal fun checkMiniFocus() {
+        if (!main.hasCallbacks(miniFocus)) main.post(miniFocus)
     }
 
     // The default Shell handler may rewrite the leash after the decor callbacks.
     private val syncSurfaces = Runnable {
+        if (config.flyme) return@Runnable
         tasks.values.forEach { t ->
             if (!t.exiting && !t.moving) {
                 t.render()
@@ -586,10 +601,15 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     }
 
     fun afterTransition() {
+        if (closed) return
         sidebar.ensure()
         split.refresh()
         if (tasks.isEmpty()) return
         if (active()) decor.attach()
+        if (config.flyme) {
+            if (tasks.values.any { it.mode == Mode.MINI && !it.exiting }) checkMiniFocus()
+            return
+        }
         main.removeCallbacks(syncSurfaces)
         main.postDelayed(syncSurfaces, 32)
     }
@@ -597,7 +617,11 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
     fun transition(info: RunningTaskInfo, opening: Boolean) {
         val task = tasks[info.taskId] ?: return
         if (task.token != info.tokenHandle || task.exiting) return
-        if (opening && task.settled() && task.mode != Mode.NORMAL) task.restore() else task.render()
+        when {
+            opening && task.settled() && task.mode != Mode.NORMAL -> task.restore()
+            config.flyme && transforms[task.id]?.sc === task.leash -> flymeSurface.restore(task)
+            else -> task.render()
+        }
     }
 
     fun raise(task: FloatingTask, reorder: Boolean = true) {
@@ -605,7 +629,13 @@ class Windows(val app: Application, private val prefs: SharedPreferences, loader
         tasks[task.id] = task
         if (reorder && task.mode == Mode.NORMAL && !task.info.focused)
             atm.call("setFocusedTask", task.id)
-        tasks.values.forEach { it.render() }
+        if (config.flyme) flymeSurface.batch {
+            for (other in tasks.values) {
+                val frame = transforms[other.id]
+                if (other === task || frame?.layer != other.layer || frame.flymePin != other.visiblePin)
+                    other.render()
+            }
+        } else tasks.values.forEach { it.render() }
         dismissPickerBehind(task)
     }
 

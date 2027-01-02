@@ -23,6 +23,8 @@ class Controls(val host: Windows) : View(host.app) {
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
     private val targets = mutableListOf<Target>()
     private val region = Region()
+    private val nextRegion = Region()
+    private var rate = 0f
     private var touched: Target? = null
     private var velocity: VelocityTracker? = null
     private var dragging = false
@@ -93,8 +95,11 @@ class Controls(val host: Windows) : View(host.app) {
         if (!attached) return
         attached = false
         host.main.removeCallbacks(releaseIdle)
+        rate = 0f
         requestedFrameRate = REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
         flyme.cancel()
+        flyme.clearRegions()
+        systemGestureExclusionRects = emptyList()
         handles.release()
         dim.release()
         viewTreeObserver.call("removeOnComputeInternalInsetsListener", insets)
@@ -139,11 +144,22 @@ class Controls(val host: Windows) : View(host.app) {
 
     // A drag already owns this pointer stream. Relayout for the final hit
     // region on release, not on every sample of the same drag.
-    fun frameChanged(task: FloatingTask) {
-        if (host.config.flyme && (task.moving || (task.animatingExit && !flyme.hasTargets(task)))) {
+    internal fun needsRegions(task: FloatingTask) =
+        !task.moving && (!task.animatingExit || flyme.hasTargets(task))
+
+    internal fun flymeFrameChanged(updateRegions: Boolean) {
+        if (!attached) return
+        if (updateRegions) changed()
+        else {
+            // Pulling a parked Pin can raise it during the captured gesture.
+            flyme.updateOrder()
             updateFrameRate()
             invalidate()
-        } else changed()
+        }
+    }
+
+    fun frameChanged(task: FloatingTask) {
+        if (host.config.flyme) flymeFrameChanged(needsRegions(task)) else changed()
     }
 
     fun detachIfIdle() {
@@ -168,25 +184,35 @@ class Controls(val host: Windows) : View(host.app) {
         host.main.postDelayed(releaseIdle, 1500)
     }
 
+    internal fun animationRate(): Float {
+        if (rate == 0f) rate = display.flymeAnimationRate()
+        return rate
+    }
+
     private fun updateFrameRate() {
-        val rate = if (host.config.flyme && host.tasks.values.any { it.animatingFrame })
-            FLYME_ANIMATION_RATE else REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
-        if (requestedFrameRate != rate) requestedFrameRate = rate
+        val moving = host.tasks.values.any { it.animatingFrame }
+        if (!moving) rate = 0f
+        val next = if (moving) animationRate() else REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+        if (requestedFrameRate != next) requestedFrameRate = next
     }
 
     fun changed() {
         if (!attached) return
-        region.setEmpty()
-        targets.clear()
         if (host.config.flyme) {
             updateFrameRate()
             dim.update()
-            flyme.regions(region)
-            menu.regions(region)
-            requestLayout()
+            nextRegion.setEmpty()
+            flyme.regions(nextRegion)
+            menu.regions(nextRegion)
+            if (region != nextRegion) {
+                region.set(nextRegion)
+                requestLayout()
+            }
             invalidate()
             return
         }
+        region.setEmpty()
+        targets.clear()
         val occupied = Region()
         for (t in host.tasks.values.toList().asReversed()) {
             if (t.exiting || !t.visible && t.mode != Mode.PINNED) continue

@@ -95,6 +95,7 @@ internal fun FloatingTask.requestFullscreen(reset: Change, source: Transform) {
         mode == Mode.MINI -> FlymeMove.MINI_FULLSCREEN
         else -> FlymeMove.FULLSCREEN
     }
+    val rate = if (move != null) host.decor.display.flymeAnimationRate() else 0f
     val status = (info.field("requestedVisibleTypes") as Int) and WindowInsets.Type.statusBars() != 0
     val insets = if (landscape || !status) Insets.NONE else host.fullscreenInsets
     // Hyper already lays out below the local caption supplied by WindowBars.
@@ -135,7 +136,7 @@ internal fun FloatingTask.requestFullscreen(reset: Change, source: Transform) {
                     val handled = runCatching {
                         val start = args!![2] as Transaction
                         val end = args[3] as Transaction
-                        startFullscreen(source, reveal, move, args[1], start, end) { finish(args[4], it) }
+                        startFullscreen(source, reveal, move, rate, args[1], start, end) { finish(args[4], it) }
                     }.getOrElse {
                         Log.w(TAG, "Fullscreen animation failed for $id", it)
                         false
@@ -169,6 +170,7 @@ private fun FloatingTask.startFullscreen(
     source: Transform,
     insets: Insets,
     move: FlymeMove?,
+    rate: Float,
     info: Any,
     start: Transaction,
     finish: Transaction,
@@ -215,7 +217,7 @@ private fun FloatingTask.startFullscreen(
         Transaction().use { first ->
             first.reparent(task, layer)
             if (move == null) caption.hide(first)
-            else first.setFrameRate(layer, FLYME_ANIMATION_RATE, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+            else first.setFrameRate(layer, rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
                 Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
             reset(first, 0, 0)
             (change.call("getSnapshot") as? SurfaceControl)?.let { first.setVisibility(it, false) }

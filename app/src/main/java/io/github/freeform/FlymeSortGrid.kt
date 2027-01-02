@@ -28,7 +28,7 @@ internal class FlymeSortGrid(
         cell.setOnLongClickListener {
             if (!editing()) return@setOnLongClickListener false
             parent.requestDisallowInterceptTouchEvent(true)
-            requestedFrameRate = FLYME_ANIMATION_RATE
+            requestedFrameRate = display.flymeAnimationRate()
             moving = cell
             from = cells.indexOf(cell)
             to = from
@@ -92,9 +92,9 @@ internal class FlymeSortGrid(
         to = target
         for (i in minOf(previous, to)..maxOf(previous, to)) {
             if (i == from) continue
-            val slot = when {
-                i in (from + 1)..to -> i - 1
-                i in to until from -> i + 1
+            val slot = when (i) {
+                in (from + 1)..to -> i - 1
+                in to until from -> i + 1
                 else -> i
             }
             val item = cells[i]

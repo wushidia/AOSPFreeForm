@@ -1,10 +1,17 @@
 package io.github.freeform
 
 import android.graphics.RectF
+import android.view.Display
 import android.view.animation.PathInterpolator
 import kotlin.math.*
 
-internal const val FLYME_ANIMATION_RATE = 120f
+// Vote only during motion, using rates the current mode can reach seamlessly.
+internal fun Display?.flymeAnimationRate(): Float {
+    val current = this?.mode ?: return 120f
+    var rate = current.refreshRate
+    for (alternative in current.alternativeRefreshRates) rate = max(rate, alternative)
+    return rate
+}
 
 // FlymePinFlingAnimationAdapter runs one SpringForce per axis with px/s initial velocity.
 internal class PinSpring(start: Float, private val end: Float, velocity: Float, damping: Float = .75f) {
@@ -103,7 +110,7 @@ internal enum class FlymeMove(val millis: Long) {
         private fun PathInterpolator.at(s: Float, duration: Float) =
             getInterpolation((s / duration).coerceIn(0f, 1f))
 
-        private fun fadeCurve(t: Float) = ((1 - kotlin.math.cos(Math.PI * t.coerceIn(0f, 1f))) / 2).toFloat()
+        private fun fadeCurve(t: Float) = ((1 - cos(Math.PI * t.coerceIn(0f, 1f))) / 2).toFloat()
         fun opacity(s: Float, opening: Boolean) = alpha.at(s, if (opening) OPEN_ALPHA_SECONDS else .13f)
         fun pin(from: RectF, to: RectF) = if (from.width() > to.width()) PIN else MOVE_PIN
     }

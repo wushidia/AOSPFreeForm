@@ -21,9 +21,13 @@ class TaskCaption(private val task: FloatingTask) {
         return builder.build()
     }
 
-    private val dots = Array(3) { mark("Dot$it") }
-    private val bar = mark("Bar")
-    private val roots = dots.toList() + bar
+    // Flyme draws its control bar in Controls. The share backdrop is independent.
+    private inner class Marks {
+        val dots = Array(3) { mark("Dot$it") }
+        val bar = mark("Bar")
+        val roots = dots.toList() + bar
+    }
+    private var marks: Marks? = null
     @Volatile private var backdrop: SurfaceControl? = null
     private val reveal = Motion()
     var backdropAlpha = 0f
@@ -83,6 +87,7 @@ class TaskCaption(private val task: FloatingTask) {
         sampler = null
         barArea = area
         if (area == null) return
+        val bar = marks?.bar ?: return
         val listener = object : CompositionSamplingListener(task.host.app.mainExecutor) {
             override fun onSampleCollected(medianLuma: Float) {
                 val dark = medianLuma > .5f
@@ -126,13 +131,14 @@ class TaskCaption(private val task: FloatingTask) {
 
     fun hide(t: Transaction) {
         sampleBar(null)
-        for (layer in roots) if (layer.isValid) t.setVisibility(layer, false)
+        val current = marks ?: return
+        for (layer in current.roots) if (layer.isValid) t.setVisibility(layer, false)
     }
 
     fun apply(t: Transaction, frame: Transform) {
         if (parent !== task.leash) {
             parent = task.leash
-            for (layer in roots) t.reparent(layer, parent)
+            marks?.roots?.forEach { t.reparent(it, parent) }
             backdrop?.let { t.reparent(it, parent) }
         }
         backdrop?.let { t.setCrop(it, frame.crop).setAlpha(it, backdropAlpha) }
@@ -146,6 +152,10 @@ class TaskCaption(private val task: FloatingTask) {
             last = null
             return
         }
+        val current = marks ?: Marks().also { marks = it }
+        val dots = current.dots
+        val bar = current.bar
+        val roots = current.roots
         var flags = task.info.taskDescription?.call("getSystemBarsAppearance") as? Int ?: 0
         val sampled = darkBar
         if (sampled != null || task.info.baseIntent.identifier == CONVERSATION_ID) {
@@ -209,11 +219,13 @@ class TaskCaption(private val task: FloatingTask) {
         reveal.stop()
         fade.stop()
         last = null
+        clearShareBackground()
+        val current = marks ?: return
+        marks = null
         Transaction().use {
-            for (layer in roots) it.reparent(layer, null)
+            for (layer in current.roots) it.reparent(layer, null)
             it.apply()
         }
-        clearShareBackground()
-        for (layer in roots) layer.release()
+        for (layer in current.roots) layer.release()
     }
 }

@@ -10,8 +10,20 @@ import androidx.core.graphics.withSave
 class FlymeControls(private val host: Windows) {
     private enum class Part { BAR, PIN, HANDLER, RESIZE }
     private enum class BarState { NORMAL, MINI, FULLSCREEN }
-    private data class Target(val task: FloatingTask, val part: Part, val region: Region)
+    private class Target(val task: FloatingTask, val part: Part) {
+        val bounds = Rect()
+        val region = Region()
+    }
     private val targets = mutableListOf<Target>()
+    private val ordered = mutableListOf<FloatingTask>()
+    private val handles = mutableListOf<FloatingTask>()
+    private val occupied = Region()
+    private val touchable = Region()
+    private val hitBox = RectF()
+    private val hitBounds = Rect()
+    private val keyboard = Rect()
+    private var count = 0
+    private var boundsChanged = false
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val outline = Path()
     private fun outline(task: FloatingTask, bounds: RectF): Path {
@@ -107,40 +119,66 @@ class FlymeControls(private val host: Windows) {
     private fun FloatingTask.controlX(b: RectF, offset: Float) =
         if (flymeWideRight) b.left - offset else b.right + offset
 
-    private fun FloatingTask.bar(b: RectF): RectF {
+    private fun FloatingTask.addBar(b: RectF) {
         val half = barPx(180) / 2f
         val depth = barPx(46)
-        if (!host.wideScreen) return RectF(b.centerX() - half, b.bottom, b.centerX() + half, b.bottom + depth)
-        val left = if (flymeWideRight) b.left - depth else b.right
-        return RectF(left, b.centerY() - half, left + depth, b.centerY() + half)
+        if (host.wideScreen) {
+            val left = if (flymeWideRight) b.left - depth else b.right
+            hitBox.set(left, b.centerY() - half, left + depth, b.centerY() + half)
+        } else hitBox.set(b.centerX() - half, b.bottom, b.centerX() + half, b.bottom + depth)
+        add(this, Part.BAR, hitBox)
     }
 
     fun hasTargets(task: FloatingTask) = targets.any { it.task === task }
 
-    fun regions(out: Region) {
+    fun clearRegions() {
         targets.clear()
-        val occupied = Region()
-        val exclusions = mutableListOf<Rect>()
-        val handles = mutableListOf<FloatingTask>()
-        fun add(t: FloatingTask, part: Part, box: RectF) {
-            val bounds = Rect().also { box.roundOut(it) }
-            val r = Region(bounds)
-            r.op(occupied, Region.Op.DIFFERENCE)
-            if (host.ime > 0) r.op(0, host.ime, host.screen.width(), host.screen.height(), Region.Op.DIFFERENCE)
-            out.op(r, Region.Op.UNION)
-            targets += Target(t, part, r)
-            exclusions += bounds
-            if (part == Part.PIN || part == Part.HANDLER) occupied.op(bounds, Region.Op.UNION)
+        ordered.clear()
+        handles.clear()
+        touchable.setEmpty()
+        keyboard.setEmpty()
+    }
+
+    // Keep the captured gesture's task and part immutable even when a new
+    // window takes its slot. Reuse Region storage for an unchanged slot.
+    private fun add(task: FloatingTask, part: Part, box: RectF) {
+        val old = targets.getOrNull(count)
+        val next = if (old?.task === task && old.part == part) old else {
+            boundsChanged = true
+            Target(task, part).also {
+                if (old == null) targets.add(it) else targets[count] = it
+            }
         }
+        count++
+        box.roundOut(hitBounds)
+        if (next.bounds != hitBounds) {
+            next.bounds.set(hitBounds)
+            boundsChanged = true
+        }
+    }
+
+    fun updateOrder() {
+        ordered.clear()
+        // Task order within each layer is already the insertion order in Windows.
+        for (task in host.tasks.values) if (!task.pinLayer) ordered.add(task)
+        for (task in host.tasks.values) if (task.pinLayer) ordered.add(task)
+        ordered.reverse()
+    }
+
+    fun regions(out: Region) {
+        count = 0
+        boundsChanged = false
+        handles.clear()
+        updateOrder()
         // The moving Pin and its incoming handler can both be on screen.
         // Every visible Pin is above the shared handler layer, regardless of task order.
         var normal: FloatingTask? = null
-        for (t in host.tasks.values.sortedByDescending { it.layer }) {
+        for (t in ordered) {
             if (t.exiting) continue
             when (t.mode) {
                 Mode.NORMAL -> if (normal == null && t.visible) normal = t
                 Mode.MINI -> {
-                    if (t.visible) add(t, Part.PIN, t.visual)
+                    if (t.visible) add(t, Part.PIN, t.box)
                     if (t.enteringHandle != null) handles += t
                 }
                 Mode.PINNED -> handles += t
@@ -150,29 +188,52 @@ class FlymeControls(private val host: Windows) {
         // SlideLaunchAppSettings hides MoveHandlerWindow. Leave the Pins and
         // their edge handles active, without a hidden bar intercepting taps.
         normal?.takeUnless { it.isFlymePicker }?.let { t ->
-            val b = t.visual
+            val b = t.box
             // Corners win where the 180dp handler overlaps them on small windows.
-            if (host.wideScreen) for (cy in listOf(b.top, b.bottom)) {
-                val cx = t.controlX(b, dp(14))
-                add(t, Part.RESIZE, RectF(cx - dp(14), cy - dp(24), cx + dp(14), cy + dp(24)))
-            } else for (cx in listOf(b.left, b.right)) {
-                add(t, Part.RESIZE, RectF(cx - dp(24), b.bottom, cx + dp(24), b.bottom + dp(28)))
+            for (i in 0..1) {
+                if (host.wideScreen) {
+                    val cy = if (i == 0) b.top else b.bottom
+                    val cx = t.controlX(b, dp(14))
+                    hitBox.set(cx - dp(14), cy - dp(24), cx + dp(14), cy + dp(24))
+                } else {
+                    val cx = if (i == 0) b.left else b.right
+                    hitBox.set(cx - dp(24), b.bottom, cx + dp(24), b.bottom + dp(28))
+                }
+                add(t, Part.RESIZE, hitBox)
             }
-            add(t, Part.BAR, t.bar(b))
+            t.addBar(b)
         }
-        host.decor.systemGestureExclusionRects = exclusions
+        if (targets.size > count) {
+            targets.subList(count, targets.size).clear()
+            boundsChanged = true
+        }
+        if (host.ime > 0) hitBounds.set(0, host.ime, host.screen.width(), host.screen.height())
+        else hitBounds.setEmpty()
+        if (boundsChanged || keyboard != hitBounds) {
+            keyboard.set(hitBounds)
+            occupied.setEmpty()
+            touchable.setEmpty()
+            for (hit in targets) {
+                hit.region.set(hit.bounds)
+                hit.region.op(occupied, Region.Op.DIFFERENCE)
+                if (!keyboard.isEmpty) hit.region.op(keyboard, Region.Op.DIFFERENCE)
+                touchable.op(hit.region, Region.Op.UNION)
+                if (hit.part == Part.PIN || hit.part == Part.HANDLER) occupied.op(hit.bounds, Region.Op.UNION)
+            }
+            if (boundsChanged) host.decor.systemGestureExclusionRects = targets.map { Rect(it.bounds) }
+        }
+        out.set(touchable)
     }
 
     fun draw(c: Canvas) {
-        val ordered = host.tasks.values.sortedByDescending { it.layer }
         val pickerVisible = host.flymePicker?.visible == true
         for (t in ordered) {
             if (!t.visible && !t.exiting) continue
-            val b = t.visual
+            val b = t.box
             c.withSave {
                 for (other in ordered) {
                     if (other === t) break
-                    if (other.visible) clipOutRect(other.visual)
+                    if (other.visible) clipOutRect(other.box)
                 }
                 t.snapshot?.let { bitmap ->
                     withClip(outline(t, b)) {
@@ -318,7 +379,7 @@ class FlymeControls(private val host: Windows) {
         goal.inset((origin.width() - width) / 2, (origin.height() - height) / 2)
         if (wide) goal.offset(if (mirror) -primary else primary, lateral) else goal.offset(lateral, primary)
         t.box.set(goal)
-        t.render()
+        t.renderMotion()
         checkBarState(t)
         barLast = rawPosition
     }
@@ -391,7 +452,7 @@ class FlymeControls(private val host: Windows) {
         val top = host.flymePinTop(origin.top + dy.roundToInt(), origin.height())
         goal.offsetTo(origin.left + dx.roundToInt(), top)
         t.box.set(goal)
-        t.render()
+        t.renderMotion()
         if (!dismissTarget(goal)) minimizeFeedback(host.shouldMinimizePin(goal, 0f))
     }
 

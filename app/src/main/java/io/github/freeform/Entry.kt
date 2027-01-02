@@ -27,10 +27,6 @@ private fun <T> onMain(action: () -> T): T {
     return work.get()
 }
 
-private fun Any.sameBoundsAndRotation() =
-    call("getStartAbsBounds") == call("getEndAbsBounds") &&
-        call("getStartRotation") == call("getEndRotation")
-
 class Entry : XposedModule() {
     private lateinit var loader: ClassLoader
     private var shell: Windows? = null
@@ -200,7 +196,7 @@ class Entry : XposedModule() {
                         if (method.parameterCount == 4) {
                             val start = chain.getArg(2) as SurfaceControl.Transaction
                             val finish = chain.getArg(3) as SurfaceControl.Transaction
-                            windows.transforms[task.taskId]?.let {
+                            windows.transforms[task.taskId]?.takeIf { it.token == task.tokenHandle }?.let {
                                 it.applyTo(start)
                                 it.applyTo(finish)
                             }
@@ -406,75 +402,7 @@ class Entry : XposedModule() {
                 }
                 true
             }
-        // Shell restores the original task transform when it reparents the recents
-        // leash. Reapply the latest frame in that same transaction, before it is shown.
-        val finishFrames = mutableMapOf<IBinder, () -> Unit>()
-        val observer = loader.loadClass(prefix + "freeform.FreeformTaskTransitionObserver")
-        for (method in observer.declaredMethods) when (method.name) {
-            "onTransitionReady" ->
-                hook(method).intercept { chain ->
-                    val result = chain.proceed()
-                    val info = chain.getArg(1)!!
-                    // TRANSIT_START_RECENTS_TRANSITION and TRANSIT_END_RECENTS_TRANSITION.
-                    // A fullscreen task can enter mini mode after this transition starts.
-                    val type = info.call("getType") as Int
-                    if (type in 1021..1022) {
-                        val finish = chain.getArg(3) as SurfaceControl.Transaction
-                        finishFrames[chain.getArg(0) as IBinder] = {
-                            for (frame in windows.transforms.values) if (frame.visible)
-                                frame.applyTo(finish)
-                        }
-                        if (type == 1021 && windows.transforms.isNotEmpty())
-                            windows.main.post { windows.recents.warm() }
-                    }
-                    val changes = info.call("getChanges") as List<*>
-                    // WM reassigns the display's root layers even for an activity
-                    // handoff or an empty TO_FRONT following a cold launch.
-                    val keepPins = windows.config.enabled && windows.config.flyme && type in 0..6 &&
-                        windows.transforms.isNotEmpty() &&
-                        (info.call("getRootCount") == 0 || info.call("findRootIndex", 0) != -1)
-                    val pins = if (keepPins)
-                        windows.transforms.entries.mapNotNullTo(mutableSetOf()) { (id, frame) ->
-                            if (frame.flymePin) id else null
-                        } else null
-                    var rootOwner: Transform? = null
-                    for (change in changes) {
-                        val task = change!!.call("getTaskInfo") as? RunningTaskInfo ?: continue
-                        val mode = change.call("getMode") as Int
-                        if (!pins.isNullOrEmpty()) {
-                            // A Pin can itself be the stationary parent of two changing pages.
-                            // A task actually moving or changing mode belongs to its animator.
-                            if (mode == 6 && windows.accepts(task) && change.sameBoundsAndRotation() &&
-                                change.ownsAnimationRoot(changes)) {
-                                rootOwner = windows.transforms[task.taskId]?.takeIf { it.visible && it.sc.isValid }
-                            } else {
-                                pins.remove(task.taskId)
-                            }
-                        }
-                        if (task.mode != FREEFORM) continue
-                        windows.main.post { windows.transition(task, mode == 1 || mode == 3) }
-                    }
-                    if (!pins.isNullOrEmpty()) {
-                        val start = chain.getArg(2) as SurfaceControl.Transaction
-                        if (rootOwner != null && info.call("getRootCount") == 1) {
-                            val root = info.call("getRoot", 0)!!.call("getLeash") as SurfaceControl
-                            if (root.isValid) start.setLayer(root, rootOwner.layer)
-                        }
-                        windows.applyFlymePinLayers(start, pins)
-                        val finish = chain.getArg(3) as SurfaceControl.Transaction
-                        finishFrames[chain.getArg(0) as IBinder] = { windows.applyFlymePinLayers(finish, pins) }
-                    }
-                    result
-                }
-            "onTransitionMerged",
-            "onTransitionFinished" ->
-                hook(method).intercept { chain ->
-                    val result = chain.proceed()
-                    finishFrames.remove(chain.getArg(0) as IBinder)?.invoke()
-                    windows.main.post { windows.afterTransition() }
-                    result
-                }
-        }
+        installTaskTransitions(loader, windows)
         val tile = loader.loadClass("com.android.systemui.qs.external.CustomTile")
         hook(tile.declaredMethods.first { it.name == "handleClick" }).intercept { chain ->
             val component = chain.thisObject!!.call("getComponent") as android.content.ComponentName
